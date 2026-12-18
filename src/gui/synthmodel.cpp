@@ -104,7 +104,9 @@ SynthModel::SynthModel(QObject *parent) : QObject(parent)
     m_chainPoll.setInterval(3000);
     connect(&m_chainPoll, &QTimer::timeout, this, &SynthModel::refreshChain);
     m_chainPoll.start();
-    QTimer::singleShot(0, this, &SynthModel::refreshChain);
+    /* Synchronous so `hurukey-gui --status` (printed before the event loop) and
+     * the first painted frame already show the real chain state. */
+    refreshChain();
 
     if (m_midiEnabled) {
         QTimer::singleShot(0, this, [this]() { if (m_midi && m_midiEnabled) m_midi->start(); });
