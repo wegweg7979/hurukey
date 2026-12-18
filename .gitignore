@@ -1,8 +1,7 @@
 build/
-hurusat
-hurusat.so
-tools/sat_harness
-tools/hs_host_check
-*.o
+/hurukey
+/hurukey.so
+/tools/synth_harness
+/tools/host_check
 /tools/shared_lifecycle_check
-/tools/hs_smooth_check
+*.o
