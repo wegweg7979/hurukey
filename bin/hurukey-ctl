@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# hurukey-ctl - turn the hurukey PipeWire filter chain on or off.
+#
+#   hurukey-ctl on [--target NAME] [--no-restart]
+#   hurukey-ctl off
+#   hurukey-ctl use | unuse         # route (or stop routing) the default sink
+#   hurukey-ctl retarget [--target NAME]
+#   hurukey-ctl status
+#
+# The synth passes its input through and adds its voices; parameters and MIDI
+# events go through the shared state file, so play/edits need no restart.
+# Used as a rack slot (hururack add hurukey_synth) it behaves the same way; the
+# window drives hururack-ctl when it finds itself in the rack.
+#
+# HURUKEY_CTL_DRYRUN=1 prints the session commands instead of running them.
+set -uo pipefail
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pipewire/pipewire.conf.d"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/hurukey"
+CONF="$CONF_DIR/90-hurukey-sink.conf"
+PLUGIN="$HOME/.local/lib/ladspa/hurukey.so"
+BIN="$HOME/.local/bin/hurukey"
+DRYRUN="${HURUKEY_CTL_DRYRUN:-0}"
+mkdir -p "$STATE_DIR"
+
+die() { echo "hurukey-ctl: $*" >&2; exit 1; }
+need() { [ -x "$1" ] || die "missing $1 (run 'make install' first)"; }
+
+session_cmd() {
+    if [ "$DRYRUN" = 1 ]; then
+        echo "dry-run: $*"
+        return 0
+    fi
+    "$@"
+}
+
+# systemd rations starts per unit (StartLimitBurst=5 in 10 s, manual starts
+# included): flush the counter before every restart and keep a cadence floor.
+RESTART_UNITS="pipewire.service pipewire-pulse.service wireplumber.service"
+RESTART_GAP_MS=2100
+
+wait_for_restart_slot() {
+    local stamp="$STATE_DIR/restart.stamp" now last gap need
+    now=$(date +%s%N)
+    last=$(cat "$stamp" 2>/dev/null || echo 0)
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    if [ "$last" -gt 0 ]; then
+        gap=$(( (now - last) / 1000000 ))
+        if [ "$gap" -lt "$RESTART_GAP_MS" ]; then
+            need=$(( RESTART_GAP_MS - gap ))
+            echo "waiting ${need} ms: two changes closer than that are a start burst"
+            [ "$DRYRUN" = 1 ] || sleep "$(printf '%d.%03d' $((need / 1000)) $((need % 1000)))"
+        fi
+    fi
+    echo "$now" > "$stamp"
+}
+
+restart_pw() {
+    echo "restarting PipeWire (audio drops for ~2 s)"
+    if [ "$DRYRUN" = 1 ]; then
+        echo "dry-run: systemctl --user reset-failed $RESTART_UNITS"
+        wait_for_restart_slot
+        echo "dry-run: systemctl --user restart $RESTART_UNITS"
+        return 0
+    fi
+    systemctl --user reset-failed $RESTART_UNITS >/dev/null 2>&1 || true
+    wait_for_restart_slot
+    if ! systemctl --user restart $RESTART_UNITS; then
+        systemctl --user reset-failed $RESTART_UNITS >/dev/null 2>&1 || true
+        systemctl --user restart $RESTART_UNITS || die "PipeWire did not restart (rc $?); check: systemctl --user status pipewire"
+    fi
+    sleep 1.5
+    for u in $RESTART_UNITS; do
+        systemctl --user is-active --quiet "$u" || die "$u is not running after the restart, so sound will not come back on its own. Fix with: systemctl --user reset-failed $RESTART_UNITS && systemctl --user restart $RESTART_UNITS"
+    done
+}
+
+hw_sink_name() {
+    # A dry run must not read the live session's sink names.
+    if [ "$DRYRUN" = 1 ]; then
+        printf '%s' "${HURUKEY_CTL_TARGET:-dryrun.sink}"
+        return 0
+    fi
+    local n
+    n=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')
+    case "$n" in hurukey*) n="" ;; esac
+    if [ -z "$n" ]; then
+        n=$(pactl list short sinks 2>/dev/null | awk '$2 !~ /^hurukey/ {print $2; exit}')
+    fi
+    if [ -z "$n" ] && [ "$DRYRUN" = 1 ]; then
+        n="${HURUKEY_CTL_TARGET:-dryrun.sink}"
+    fi
+    printf '%s' "$n"
+}
+
+write_conf() {
+    local target="$1"
+    mkdir -p "$CONF_DIR" || die "cannot create $CONF_DIR"
+    "$BIN" --emit-conf --plugin "$PLUGIN" --target "$target" > "$CONF" || die "could not write $CONF"
+    echo "$target" > "$STATE_DIR/target"
+    echo "wrote $CONF"
+}
+
+set_default_sink() {
+    if [ "$DRYRUN" = 1 ]; then
+        session_cmd wpctl set-default hurukey.sink
+        echo "default sink -> hurukey (dry-run)"
+        return 0
+    fi
+    local id
+    id=$(pactl list short sinks 2>/dev/null | awk '$2 ~ /^hurukey/ {print $1; exit}')
+    if [ -n "$id" ]; then
+        session_cmd wpctl set-default "$id" && echo "default sink -> hurukey (id $id)"
+    else
+        echo "warning: hurukey sink not found; audio not routed through it" >&2
+    fi
+    pactl list short sink-inputs 2>/dev/null | awk '{print $1}' | while read -r i; do
+        session_cmd pactl move-sink-input "$i" "$id" >/dev/null 2>&1 || true
+    done
+}
+
+# wpctl set-default wants the numeric sink ID, not a node name; resolve it.
+sink_id_of() {
+    pactl list short sinks 2>/dev/null | awk -v n="$1" '$2 == n {print $1; exit}'
+}
+
+restore_default() {
+    local n id
+    n=$(hw_sink_name)
+    [ -n "$n" ] || return 0
+    if [ "$DRYRUN" = 1 ]; then
+        session_cmd wpctl set-default "$n" >/dev/null && echo "default sink -> $n"
+        return 0
+    fi
+    id=$(sink_id_of "$n")
+    if [ -n "$id" ]; then
+        wpctl set-default "$id" >/dev/null && echo "default sink -> $n (id $id)"
+    else
+        echo "warning: could not restore the default sink: '$n' is not in the graph" >&2
+    fi
+}
+
+cmd=${1:-status}; shift || true
+target_opt="" norestart=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --target) target_opt="${2:-}"; shift 2 ;;
+        --no-restart) norestart=1; shift ;;
+        -*) die "unknown option $1" ;;
+        *) die "unknown argument $1" ;;
+    esac
+done
+
+case "$cmd" in
+on)
+    need "$BIN"; need "$PLUGIN"
+    if [ -f "$CONF_DIR/90-hururack-sink.conf" ]; then
+        die "the hururack sink chain is active — add hurukey_synth as a rack slot instead (or turn the rack off first)"
+    fi
+    target="$target_opt"
+    if [ -z "$target" ]; then
+        target=$(hw_sink_name)
+        [ -n "$target" ] || die "no hardware sink found to attach to"
+    fi
+    write_conf "$target"
+    if [ "$norestart" = 1 ]; then
+        echo "config installed; it takes effect when PipeWire next starts"
+        echo "afterwards route audio with: hurukey-ctl use"
+        exit 0
+    fi
+    restart_pw
+    set_default_sink
+    echo "hurukey chain enabled (target: $target)"
+    ;;
+off)
+    rm -f "$CONF"
+    echo "removed hurukey config"
+    restart_pw
+    restore_default
+    ;;
+use)
+    if [ "$DRYRUN" != 1 ] && \
+       ! pactl list short sinks 2>/dev/null | awk '$2 ~ /^hurukey/ {found=1} END {exit !found}'; then
+        die "hurukey sink is not in the graph yet (restart PipeWire or log in again)"
+    fi
+    set_default_sink
+    ;;
+unuse)
+    restore_default
+    ;;
+retarget)
+    t="${target_opt:-$(hw_sink_name)}"
+    [ -n "$t" ] || die "no hardware sink found"
+    write_conf "$t"
+    restart_pw; set_default_sink
+    ;;
+status)
+    echo "plugin:   $([ -f "$PLUGIN" ] && echo "$PLUGIN" || echo MISSING)"
+    echo "binary:   $([ -x "$BIN" ] && echo "$BIN" || echo MISSING)"
+    echo "conf:     $([ -f "$CONF" ] && echo "$CONF" || echo '(none)')"
+    echo "target:   $(cat "$STATE_DIR/target" 2>/dev/null || echo '(unset)')"
+    if [ "$DRYRUN" = 1 ]; then
+        echo "nodes:    (dry-run)"
+        echo "default:  (dry-run)"
+        echo "routed:   dry-run"
+    else
+        echo "nodes:    $(pactl list short sinks 2>/dev/null | awk '$2 ~ /^hurukey/ {printf "%s ", $2}')"
+        echo "default:  $(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')"
+        echo "routed:   $(case "$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')" in hurukey*) echo yes ;; *) echo no ;; esac)"
+    fi
+    ;;
+*)
+    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

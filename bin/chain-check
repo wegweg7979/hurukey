@@ -1,0 +1,71 @@
+#!/bin/sh
+# bin/chain-check - the emitted hurukey config in a private PipeWire daemon:
+# the plugin loads, every control is accepted, the ports map as the config says
+# and the graph has its inputs/outputs. No session, no hardware.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+make -C "$root" hurukey hurukey.so >/dev/null
+
+run=$(mktemp -d)
+pid=""
+cleanup() {
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    [ -n "$pid" ] && wait "$pid" 2>/dev/null || true
+    rm -rf "$run"
+}
+trap cleanup EXIT
+
+"$root/hurukey" --emit-conf --plugin "$root/hurukey.so" > "$run/chain.conf"
+
+chain_module=$(grep -v '^#' "$run/chain.conf" \
+    | sed -n '/^context.modules = \[/,$p' | sed '1d' | sed 's/^\][[:space:]]*$//')
+
+{
+    echo 'context.properties = { core.daemon = true core.name = "huk-check" log.level = 3 }'
+    echo 'context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert support.* = support/libspa-support }'
+    echo 'context.modules = ['
+    echo '  { name = libpipewire-module-protocol-native }'
+    echo '  { name = libpipewire-module-client-node }'
+    echo '  { name = libpipewire-module-adapter }'
+    printf '%s\n' "$chain_module"
+    echo ']'
+} > "$run/pipewire.conf"
+
+PIPEWIRE_RUNTIME_DIR="$run" XDG_RUNTIME_DIR="$run" PIPEWIRE_DEBUG=3 \
+    pipewire -c "$run/pipewire.conf" > "$run/pw.log" 2>&1 &
+pid=$!
+sleep 2
+kill "$pid" 2>/dev/null || true
+wait "$pid" 2>/dev/null || true
+pid=""
+
+fail=0
+ok()  { echo "PASS  $*"; }
+bad() { echo "FAIL  $*"; fail=1; }
+
+if grep -q "can not be set" "$run/pw.log"; then
+    bad "the host rejected a control from the config:"
+    grep "can not be set" "$run/pw.log" | sed 's/.*\] //; s/^/        /'
+else
+    ok "the host accepted every control in the config"
+fi
+
+for want in "using port 0 ('Input L') as input 0" \
+            "using port 1 ('Input R') as input 1" \
+            "using port 2 ('Output L') as output 0" \
+            "using port 3 ('Output R') as output 1" \
+            "using port 4 ('Bypass') as control 0"; do
+    grep -qF "$want" "$run/pw.log" && ok "host mapped: $want" || bad "missing port mapping: $want"
+done
+
+errs=$(grep -E '^\[E\]' "$run/pw.log" | grep -v "can't connect: Host is down" || true)
+if [ -n "$errs" ]; then
+    bad "unexpected host errors:"
+    printf '%s\n' "$errs" | sed 's/^/        /'
+else
+    ok "no unexpected host errors (only the bare-daemon connect line)"
+fi
+
+[ "$fail" = 0 ] && echo "        the hurukey chain loads and maps in a real PipeWire host"
+exit $fail

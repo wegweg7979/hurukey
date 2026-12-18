@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=huruKey
+Comment=Polyphonic synth for the hururack chain
+Exec=hurukey-gui
+Icon=hurukey-gui
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+StartupNotify=true

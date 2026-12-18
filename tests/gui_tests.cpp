@@ -1,0 +1,254 @@
+// Model tests: parameter round trip, clamping, event ring, octave, MIDI event
+// conversion and the rack-aware chain button against fake ctl scripts.
+#include <QtTest>
+
+#include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
+
+#include "hurukey_shared.h"
+#include "midiinput.h"
+#include "synthmodel.h"
+
+class GuiTests : public QObject
+{
+    Q_OBJECT
+private slots:
+    void init();
+    void cleanup();
+
+    void paramRoundTrip();
+    void paramClampAndUnknown();
+    void resetRestoresDefaults();
+    void noteEventsThroughShared();
+    void octaveAndNoteNames();
+    void seqEventConversion();
+    void chainToggleStandalone();
+    void chainToggleRacked();
+
+private:
+    QString writeScript(const QString &dir, const QString &name, const QString &body);
+    QTemporaryDir *m_tmp = nullptr;
+    QByteArray m_oldPath;
+    QByteArray m_oldRuntime;
+};
+
+void GuiTests::init()
+{
+    m_oldPath = qgetenv("PATH");
+    m_oldRuntime = qgetenv("XDG_RUNTIME_DIR");
+    m_tmp = new QTemporaryDir;
+    qputenv("XDG_CONFIG_HOME", (m_tmp->path() + "/config").toUtf8());
+    qputenv("XDG_RUNTIME_DIR", m_tmp->path().toUtf8());
+    qunsetenv("HURUKEY_SHARED");
+    qputenv("HURUKEY_NO_MIDI", "1");
+    qputenv("PATH", (m_tmp->path() + "/bin:" + QString::fromLocal8Bit(m_oldPath)).toUtf8());
+    QDir().mkpath(m_tmp->path() + "/bin");
+}
+
+void GuiTests::cleanup()
+{
+    qputenv("PATH", m_oldPath);
+    qputenv("XDG_RUNTIME_DIR", m_oldRuntime);
+    qunsetenv("HURUKEY_NO_MIDI");
+    delete m_tmp;
+    m_tmp = nullptr;
+}
+
+QString GuiTests::writeScript(const QString &dir, const QString &name, const QString &body)
+{
+    const QString path = dir + QLatin1Char('/') + name;
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return {};
+    QTextStream ts(&f);
+    ts << "#!/bin/sh\n" << body << "\n";
+    ts.flush();
+    f.close();
+    f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    return path;
+}
+
+void GuiTests::paramRoundTrip()
+{
+    SynthModel m;
+    QVERIFY(m.sharedOpen());
+    m.setParam(QStringLiteral("cutoff"), 1000.0);
+    m.setParam(QStringLiteral("master"), 0.42);
+    QCOMPARE(m.param(QStringLiteral("cutoff")), 1000.0);
+    QCOMPARE(m.rawParams().v[HUK_P_MASTER], 0.42f);
+
+    HurukeyShared *sh = hurukey_shared_open(m.sharedPath().toLocal8Bit().constData(), 0);
+    QVERIFY(sh);
+    HukParams p;
+    QVERIFY(hurukey_shared_read_params(sh, &p));
+    QCOMPARE(p.v[HUK_P_CUTOFF], 1000.0f);
+    QCOMPARE(p.v[HUK_P_MASTER], 0.42f);
+    hurukey_shared_close(sh);
+
+    // the controls metadata exposes all 23 params in 6 groups
+    int n = 0;
+    for (const QVariant &g : m.groups()) n += g.toMap().value(QStringLiteral("controls")).toList().size();
+    QCOMPARE(n, (int)HUK_PARAM_COUNT);
+    QCOMPARE(m.groups().size(), 6);
+}
+
+void GuiTests::paramClampAndUnknown()
+{
+    SynthModel m;
+    m.setParam(QStringLiteral("cutoff"), 5.0);
+    QCOMPARE(m.param(QStringLiteral("cutoff")), 20.0);
+    m.setParam(QStringLiteral("cutoff"), 999999.0);
+    QCOMPARE(m.param(QStringLiteral("cutoff")), 20000.0);
+    m.setParam(QStringLiteral("ceiling"), -99.0);
+    QCOMPARE(m.param(QStringLiteral("ceiling")), -12.0);
+    m.setParam(QStringLiteral("osc1_wave"), 9.0);
+    QCOMPARE(m.param(QStringLiteral("osc1_wave")), 3.0);
+    m.setParam(QStringLiteral("nonsense"), 1.0); // ignored
+    QCOMPARE(m.param(QStringLiteral("master")), (double)0.7f);
+}
+
+void GuiTests::resetRestoresDefaults()
+{
+    SynthModel m;
+    m.setParam(QStringLiteral("cutoff"), 500.0);
+    m.setParam(QStringLiteral("osc1_wave"), 0.0);
+    m.setParam(QStringLiteral("master"), 0.1);
+    m.resetParams();
+    HukParams d;
+    hurukey_params_default(&d);
+    for (int i = 0; i < HUK_PARAM_COUNT; ++i)
+        QCOMPARE(m.rawParams().v[i], d.v[i]);
+}
+
+void GuiTests::noteEventsThroughShared()
+{
+    SynthModel m;
+    HurukeyShared *sh = hurukey_shared_open(m.sharedPath().toLocal8Bit().constData(), 0);
+    QVERIFY(sh);
+    m.noteOn(60, 100);
+    m.noteOn(64, 0);   // clamped to 1
+    m.noteOff(60);
+    m.allNotesOff();
+    HukEvent ev;
+    QVERIFY(hurukey_shared_pop_event(sh, &ev));
+    QCOMPARE(ev.type, (uint32_t)HUK_EV_NOTE_ON);
+    QCOMPARE(ev.a, 60u);
+    QCOMPARE(ev.b, 100u);
+    QVERIFY(hurukey_shared_pop_event(sh, &ev));
+    QCOMPARE(ev.a, 64u);
+    QCOMPARE(ev.b, 1u);
+    QVERIFY(hurukey_shared_pop_event(sh, &ev));
+    QCOMPARE(ev.type, (uint32_t)HUK_EV_NOTE_OFF);
+    QCOMPARE(ev.a, 60u);
+    QVERIFY(hurukey_shared_pop_event(sh, &ev));
+    QCOMPARE(ev.type, (uint32_t)HUK_EV_ALL_OFF);
+    QVERIFY(!hurukey_shared_pop_event(sh, &ev));
+    hurukey_shared_close(sh);
+}
+
+void GuiTests::octaveAndNoteNames()
+{
+    SynthModel m;
+    QCOMPARE(m.octave(), 4);
+    m.setOctave(99);
+    QCOMPARE(m.octave(), 8);
+    m.setOctave(-3);
+    QCOMPARE(m.octave(), 0);
+    QCOMPARE(m.noteName(60), QStringLiteral("C4"));
+    QCOMPARE(m.noteName(69), QStringLiteral("A4"));
+    QCOMPARE(m.noteName(61), QStringLiteral("C#4"));
+}
+
+void GuiTests::seqEventConversion()
+{
+    snd_seq_event ev;
+    HukEvent out;
+    std::memset(&ev, 0, sizeof(ev));
+    ev.type = SNDRV_SEQ_EVENT_NOTEON;
+    ev.data.note.note = 60;
+    ev.data.note.velocity = 100;
+    QVERIFY(MidiInput::eventFromSeq(ev, &out));
+    QCOMPARE(out.type, (uint32_t)HUK_EV_NOTE_ON);
+    QCOMPARE(out.a, 60u);
+    QCOMPARE(out.b, 100u);
+
+    ev.data.note.velocity = 0; // running-status note off
+    QVERIFY(MidiInput::eventFromSeq(ev, &out));
+    QCOMPARE(out.type, (uint32_t)HUK_EV_NOTE_OFF);
+
+    ev.type = SNDRV_SEQ_EVENT_CONTROLLER;
+    ev.data.control.param = 64;
+    ev.data.control.value = 127;
+    QVERIFY(MidiInput::eventFromSeq(ev, &out));
+    QCOMPARE(out.type, (uint32_t)HUK_EV_CONTROL);
+    QCOMPARE(out.a, 64u);
+    QCOMPARE(out.b, 127u);
+
+    ev.data.control.param = 123;
+    ev.data.control.value = 0;
+    QVERIFY(MidiInput::eventFromSeq(ev, &out));
+    QCOMPARE(out.type, (uint32_t)HUK_EV_ALL_OFF);
+
+    ev.type = SNDRV_SEQ_EVENT_PITCHBEND;
+    ev.data.control.value = 0;
+    QVERIFY(MidiInput::eventFromSeq(ev, &out));
+    QCOMPARE(out.type, (uint32_t)HUK_EV_PITCH_BEND);
+    QCOMPARE(out.a, 8192u);
+    ev.data.control.value = -8192;
+    QVERIFY(MidiInput::eventFromSeq(ev, &out));
+    QCOMPARE(out.a, 0u);
+    ev.data.control.value = 8191;
+    QVERIFY(MidiInput::eventFromSeq(ev, &out));
+    QCOMPARE(out.a, 16383u);
+
+    ev.type = SNDRV_SEQ_EVENT_CLOCK; // ignored
+    QVERIFY(!MidiInput::eventFromSeq(ev, &out));
+}
+
+void GuiTests::chainToggleStandalone()
+{
+    const QString bin = m_tmp->path() + "/bin";
+    writeScript(bin, "hururack", "exit 1"); // not a rack slot
+    writeScript(bin, "hurukey-ctl",
+                "case \"$1\" in\n"
+                "  status) echo 'plugin: /x'; echo 'conf:     (none)' ;;\n"
+                "  on) echo 'hurukey chain enabled' ;;\n"
+                "  off) echo 'hurukey chain disabled' ;;\n"
+                "esac");
+    SynthModel m;
+    m.refreshChain();
+    QVERIFY(!m.racked());
+    QVERIFY(!m.chainOn());
+    m.setStatus(QString()); // unused
+    m.toggleChain();
+    QTRY_VERIFY(!m.chainBusy());
+    QVERIFY(m.chainOn());
+    QVERIFY(m.status().contains(QStringLiteral("enabled")));
+    m.toggleChain();
+    QTRY_VERIFY(!m.chainBusy());
+    QVERIFY(!m.chainOn());
+}
+
+void GuiTests::chainToggleRacked()
+{
+    const QString bin = m_tmp->path() + "/bin";
+    writeScript(bin, "hururack", "if [ \"$1\" = --slot-of ]; then echo 1; exit 0; fi; exit 1");
+    writeScript(bin, "hurukey-ctl", "echo 'hurukey-ctl should not be called' >&2; exit 7");
+    writeScript(bin, "hururack-ctl",
+                "case \"$1\" in\n"
+                "  status) echo 'conf:     /tmp/90-hururack-sink.conf' ;;\n"
+                "  off) echo 'hururack chain disabled' ;;\n"
+                "  on) echo 'hururack chain enabled' ;;\n"
+                "esac");
+    SynthModel m;
+    m.refreshChain();
+    QVERIFY(m.racked());
+    QVERIFY(m.chainOn());
+    m.toggleChain();
+    QTRY_VERIFY(!m.chainBusy());
+    QVERIFY(!m.chainOn());
+    QVERIFY(m.status().contains(QStringLiteral("disabled")));
+}
+
+QTEST_MAIN(GuiTests)
+#include "gui_tests.moc"

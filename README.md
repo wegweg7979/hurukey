@@ -1,0 +1,81 @@
+# hurukey
+
+A small polyphonic synth for the [hururack](../hururack) PipeWire chain: a
+stereo LADSPA plugin (`hurukey_synth`) plus a Qt6/QML window, live parameters
+and a MIDI event ring in one shared mmap file, and an ALSA-sequencer MIDI
+input (raw ioctl, no libasound).
+
+```
+src/hurukey_dsp.*      synth core: 8 voices, 2 oscs, SVF filter, 2 ADSRs, LFO, look-ahead limiter
+src/hurukey_shared.*   shared state file: 23 params (seqlock), MPSC event ring, meters/spectrum
+src/hurukey_ladspa.c   LADSPA wrapper, label hurukey_synth (2 in / 2 out + Bypass)
+src/hurukey_cli.c      hurukey (--emit-conf, --defaults, --live, --note/--raw)
+src/gui/               hurukey-gui: SynthModel, MidiInput, Main.qml, Knob.qml, Theme
+bin/hurukey-ctl        standalone sink chain on/off (same pattern as the other plugins)
+bin/ctl-check          hurukey-ctl dry-run checks
+bin/chain-check        emitted config in a private PipeWire daemon (real host check)
+tools/synth_harness.c  DSP checks: pitch, waveforms, envelopes, filter, LFO, limiter, voices
+tools/shared_lifecycle_check.c   shared-file states + event ring order/overflow
+tools/host_check.c     dlopen host: bypass bit-exact, look-ahead passthrough, live params, ring
+tests/                 Qt tests: model, QML wiring (clicks/keys), real ALSA sequencer round trip
+```
+
+## Sound
+
+* 2 oscillators: sine / square / saw / triangle (square + saw polyBLEP), osc 2 detune in semitones.
+* Per-voice 2-pole state-variable filter LP/HP/BP/off, cutoff 20 Hz–20 kHz, resonance, envelope amount.
+* Amp ADSR + filter ADSR (linear attack, exponential decay/release), velocity scales the amp.
+* Global LFO: sine / triangle / square, 0.05–20 Hz, depth to pitch (cents) and cutoff (octaves).
+* 8-voice polyphony, retrigger same note, steal releasing voice first then oldest.
+* MIDI: note on/off (velocity 0 = off), pitch bend (±2 st), CC64 sustain, CC120/123 all sound/notes off.
+* Output: input passes through at unity and the synth is added on top, then master volume
+  and a 5 ms look-ahead brickwall limiter (ceiling −12..0 dBFS, 60 ms release, hard clamp).
+  Bypass is bit-exact pass-through (no synth, no delay); active path adds 5 ms latency to the
+  passthrough.
+* Live params smooth over ~10 ms (master, cutoff); everything else applies immediately.
+
+## MIDI
+
+`hurukey-gui` opens `/dev/snd/seq`, creates the client `hurukey` / port `hurukey in`, and
+subscribes to every source port (a USB keyboard's port, another app's port, Midi Through).
+It rescans every 2 s, so hot-plugging a keyboard works without restarting the window.
+The on-screen keyboard and the computer keys (`Z S X D C V G B H N J M` + `Q 2 W 3 E R 5 T 6 Y 7 U`,
+`−`/`=` change octave) push into the same event ring, so keyboard and MIDI mix freely.
+
+MIDI enters the plugin through the shared ring (`HukEvent`: note on/off, bend, CC, all-off),
+consumed at the start of every audio chunk (≤512 frames → ≤10.7 ms at 48 kHz).
+
+## Using it with the rack
+
+```
+./bin/gui-build && make install && make install-gui
+hururack add hurukey_synth          # adds the slot, rewrites the rack config
+hururack-ctl reload                 # PipeWire restarts (~2 s)
+hurukey-gui                         # the window; chain button drives hururack-ctl when racked
+```
+
+The rack emitter drops `node.passive` when any slot label ends in `_synth`, so a rack with
+the synth keeps processing while nothing plays into `rack.sink` (a passive chain would only
+run while another app feeds it, and MIDI notes would be silent). Effect-only racks stay passive.
+
+Standalone (no rack): `hurukey-ctl on` emits `90-hurukey-sink.conf` (also non-passive) and
+routes the default sink through `hurukey.sink`; `hurukey-ctl off` removes it and restores the
+hardware sink.
+
+## CLI
+
+```
+hurukey --emit-conf [--plugin PATH] [--target NAME]   filter-chain block
+hurukey --defaults                                    factory parameters
+hurukey --live [--set KEY=VALUE ...]                  read/write the shared params
+hurukey --note 60 --secs 1 --raw                      render one note (f32le stereo)
+```
+
+## Checks
+
+```
+make check              # synth_harness + shared_lifecycle_check + host_check + ctl-check
+make chain-test         # emitted chain in a private PipeWire daemon
+./bin/gui-test          # builds the GUI in the image, runs ctest, renders build/smoke.png
+../audio-ci.sh          # whole suite (now includes hurukey)
+```

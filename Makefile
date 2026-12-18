@@ -1,0 +1,73 @@
+CC      ?= cc
+GLUEDIR ?= ../huruverb/glue
+CFLAGS  ?= -O2 -g -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L -fno-math-errno
+CFLAGS  += -I$(GLUEDIR) -Isrc
+LDLIBS  ?= -lm
+
+PREFIX    ?= $(HOME)/.local
+BINDIR    ?= $(PREFIX)/bin
+LADSPADIR ?= $(PREFIX)/lib/ladspa
+DATADIR   ?= $(PREFIX)/share
+APPDIR    ?= $(DATADIR)/applications
+ICONDIR   ?= $(DATADIR)/icons/hicolor/scalable/apps
+
+SRC_COMMON = src/hurukey_dsp.c src/hurukey_shared.c \
+             $(GLUEDIR)/glue_shared.c $(GLUEDIR)/glue_spectrum.c
+HDRS       = src/hurukey_dsp.h src/hurukey_shared.h \
+             $(GLUEDIR)/glue_shared.h $(GLUEDIR)/glue_spectrum.h \
+             $(GLUEDIR)/glue_ladspa.h
+
+all: hurukey hurukey.so tools/synth_harness tools/shared_lifecycle_check
+
+hurukey: src/hurukey_cli.c $(SRC_COMMON) $(HDRS)
+	$(CC) $(CFLAGS) -o $@ src/hurukey_cli.c $(SRC_COMMON) $(LDLIBS)
+
+hurukey.so: src/hurukey_ladspa.c $(SRC_COMMON) $(HDRS) src/ladspa_min.h $(GLUEDIR)/glue_ladspa.c
+	$(CC) $(CFLAGS) -fPIC -shared -o $@ src/hurukey_ladspa.c $(SRC_COMMON) $(GLUEDIR)/glue_ladspa.c $(LDLIBS)
+
+# DSP core checks: pitch, waveforms, envelopes, filter, LFO, limiter, voices.
+tools/synth_harness: tools/synth_harness.c $(SRC_COMMON) $(HDRS)
+	$(CC) $(CFLAGS) -o $@ tools/synth_harness.c $(SRC_COMMON) $(LDLIBS)
+
+tools/shared_lifecycle_check: tools/shared_lifecycle_check.c $(SRC_COMMON) $(HDRS)
+	$(CC) $(CFLAGS) -o $@ tools/shared_lifecycle_check.c $(SRC_COMMON) $(LDLIBS)
+
+# Loads hurukey.so like PipeWire does: bypass bit-exact, input passthrough,
+# live params + MIDI ring through the shared file.
+tools/host_check: tools/host_check.c $(SRC_COMMON) $(HDRS) src/ladspa_min.h
+	$(CC) $(CFLAGS) -o $@ tools/host_check.c $(SRC_COMMON) -ldl $(LDLIBS)
+
+install: all
+	install -d $(LADSPADIR) $(BINDIR)
+	install -m 755 hurukey.so $(LADSPADIR)/hurukey.so
+	install -m 755 hurukey    $(BINDIR)/hurukey
+	install -m 755 bin/hurukey-ctl $(BINDIR)/hurukey-ctl
+
+install-gui: gui
+	install -d $(BINDIR) $(APPDIR) $(ICONDIR)
+	install -m 755 build/hurukey-gui $(BINDIR)/hurukey-gui
+	install -m 644 pkgbuild/hurukey-gui.desktop $(APPDIR)/hurukey-gui.desktop
+	install -m 644 pkgbuild/hurukey-gui.svg $(ICONDIR)/hurukey-gui.svg
+
+gui:
+	./bin/gui-build
+
+gui-test:
+	./bin/gui-test
+
+check: all tools/host_check
+	./tools/synth_harness
+	./tools/shared_lifecycle_check
+	./tools/host_check ./hurukey.so
+	./bin/ctl-check
+
+# Loads the chain into a private PipeWire daemon (not part of check: under the
+# sanitizer pass it would load an ASan .so into a non-instrumented pipewire).
+chain-test: hurukey hurukey.so
+	./bin/chain-check
+
+clean:
+	rm -f hurukey hurukey.so tools/synth_harness tools/host_check tools/shared_lifecycle_check
+	rm -rf build
+
+.PHONY: all install install-gui gui gui-test check chain-test clean

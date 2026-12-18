@@ -1,0 +1,22 @@
+#!/bin/sh
+# Build the GUI in the image: the host has the Qt runtime, not the -devel files.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+image="${HURUKEY_GUI_BUILD_IMAGE:-ghcr.io/wegweg7979/hurunagus-hyprland:latest}"
+
+if [ -z "${HURUKEY_GUI_IN_CONTAINER:-}" ] \
+   && [ ! -e /usr/lib64/cmake/Qt6/Qt6Config.cmake ] \
+   && command -v podman >/dev/null 2>&1; then
+    echo "bin/gui-build: no Qt6 development files on this host — building in $image"
+    podman pull -q "$image" >/dev/null
+    exec podman run --rm --security-opt label=disable --userns=keep-id \
+        -e HURUKEY_GUI_IN_CONTAINER=1 \
+        -e HOME="$HOME" \
+        -e HURUVERB_GLUE_DIR=/work/huruverb/glue \
+        -v "$root:$root" -v "$(dirname "$root"):/work:ro" -w "$root" \
+        "$image" sh "$root/bin/gui-build"
+fi
+
+cmake -S "$root" -B "$root/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
+cmake --build "$root/build" -j"$(nproc)"
+echo "built $root/build/hurukey-gui"

@@ -1,0 +1,77 @@
+#!/bin/sh
+# bin/ctl-check - hurukey-ctl in its throwaway dry-run sandbox.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+fail=0
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+export HOME="$tmp/home"
+export XDG_CONFIG_HOME="$tmp/config"
+export XDG_STATE_HOME="$tmp/state"
+export HURUKEY_CTL_DRYRUN=1
+export HURUKEY_CTL_TARGET=dryrun.sink
+export HURUKEY_SHARED="$tmp/live.shared"
+mkdir -p "$HOME/.local/bin" "$HOME/.local/lib/ladspa"
+
+cp "$root/bin/hurukey-ctl" "$HOME/.local/bin/hurukey-ctl"
+cp "$root/hurukey" "$HOME/.local/bin/hurukey"
+cp "$root/hurukey.so" "$HOME/.local/lib/ladspa/hurukey.so"
+ctl="$HOME/.local/bin/hurukey-ctl"
+conf="$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hurukey-sink.conf"
+
+ok()  { echo "PASS  $*"; }
+bad() { echo "FAIL  $*"; fail=1; }
+expect() { echo "$2" | grep -q -- "$1" && ok "$3" || bad "$3 (got: $2)"; }
+
+out=$("$ctl" on 2>&1) || bad "on failed: $out"
+expect 'hurukey_synth' "$(cat "$conf")" "on emits a hurukey_synth chain config"
+expect 'node\.name *= *"hurukey\.sink"' "$(cat "$conf")" "config creates the hurukey.sink capture node"
+expect 'node\.target *= *"dryrun\.sink"' "$(cat "$conf")" "config targets the hardware sink"
+grep -q 'node.passive' "$conf" && bad "config marks the chain passive (synth would only run while an app plays)" \
+    || ok "config is non-passive so the synth runs while idle"
+expect 'control = {' "$(cat "$conf")" "node carries the Bypass control"
+[ "$(cat "$XDG_STATE_HOME/hurukey/target")" = dryrun.sink ] || bad "on did not store the target"
+expect 'reset-failed pipewire.service' "$out" "a restart flushes the systemd start-limit counter first"
+expect 'restarting PipeWire' "$out" "on restarts the session"
+expect 'default sink -> hurukey' "$out" "on routes the default sink to the chain"
+
+out=$("$ctl" status 2>&1) || bad "status failed"
+expect "conf:     $conf" "$out" "status reports the installed config"
+
+out=$("$ctl" use 2>&1) || bad "use failed"
+expect 'dry-run: wpctl set-default' "$out" "use routes the default sink (dry-run)"
+out=$("$ctl" unuse 2>&1) || bad "unuse failed"
+expect 'default sink -> dryrun.sink' "$out" "unuse restores the hardware sink (dry-run)"
+
+# live parameters through the CLI -> shared file
+out=$("$HOME/.local/bin/hurukey" --set cutoff=1000 --set master=0.42 --live 2>&1) \
+    || bad "--set/--live failed: $out"
+out=$("$HOME/.local/bin/hurukey" --live 2>&1)
+expect 'cutoff = 1000' "$out" "--live reads back the written cutoff"
+expect 'master = 0.42' "$out" "--live reads back the written master"
+
+# rack refusal
+mkdir -p "$(dirname "$conf")"
+echo "# dummy" > "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hururack-sink.conf"
+if "$ctl" on >/dev/null 2>&1; then
+    bad "on started while the rack chain config is present"
+else
+    ok "on refuses while 90-hururack-sink.conf is present"
+fi
+rm -f "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hururack-sink.conf"
+
+out=$("$ctl" off 2>&1) || bad "off failed: $out"
+[ -f "$conf" ] && bad "off left the config behind" || ok "off removes the config"
+expect 'default sink -> dryrun.sink' "$out" "off restores the hardware sink"
+
+out=$("$ctl" on --no-restart 2>&1) || bad "on --no-restart failed: $out"
+echo "$out" | grep -q 'restarting PipeWire' && bad "--no-restart restarted the session" \
+    || ok "--no-restart writes the config and leaves the session alone"
+[ -f "$conf" ] || bad "--no-restart wrote no config"
+if "$ctl" on --bogus >/dev/null 2>&1; then bad "unknown option accepted"; else ok "unknown option rejected"; fi
+"$ctl" off >/dev/null 2>&1 || true
+
+[ "$fail" = 0 ] && echo "ok: hurukey-ctl behaves as documented"
+exit $fail

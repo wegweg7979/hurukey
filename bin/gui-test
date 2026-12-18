@@ -1,0 +1,23 @@
+#!/bin/sh
+# Build the GUI, run the tests, and render the real window offscreen.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+make -C "$root" hurukey hurukey.so >/dev/null
+"$root/bin/gui-build"
+
+QT_QPA_PLATFORM=offscreen ctest --test-dir "$root/build" --output-on-failure \
+    --no-tests=error "$@"
+
+runtime=$(mktemp -d)
+shotdir=$(mktemp -d)
+trap 'rm -rf "$runtime" "$shotdir"' EXIT
+
+XDG_RUNTIME_DIR="$runtime" XDG_CONFIG_HOME="$runtime/config" \
+QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
+    "$root/build/hurukey-gui" --no-midi --shot "$shotdir/smoke.png"
+test -s "$shotdir/smoke.png" || {
+    echo "bin/gui-test: the window did not render — see the QML errors above" >&2
+    exit 1
+}
+cp "$shotdir/smoke.png" "$root/build/smoke.png"
+echo "bin/gui-test: the window rendered ($root/build/smoke.png)"
