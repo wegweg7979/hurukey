@@ -7,6 +7,7 @@ Item {
     id: knob
 
     property real value: 0
+    property real defValue: 0
     property real from: 0
     property real to: 1
     property bool logScale: false
@@ -128,9 +129,11 @@ Item {
         property real pressF: 0
 
         onPressed: function(mouse) { pressY = mouse.y; pressF = knob.fraction }
+        onDoubleClicked: function(mouse) { knob.edited(knob.defValue) }
         onPositionChanged: function(mouse) {
             if (!pressed) return
-            const f = Math.max(0, Math.min(1, pressF + (pressY - mouse.y) / 150))
+            const range = (mouse.modifiers & Qt.ShiftModifier) ? 600 : 150
+            const f = Math.max(0, Math.min(1, pressF + (pressY - mouse.y) / range))
             const v = knob.snap(knob.fromFraction(f))
             if (v !== knob.value) knob.edited(v)
         }

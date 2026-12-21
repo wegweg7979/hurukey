@@ -8,6 +8,8 @@
 
 #include <cmath>
 #include <cstring>
+#include <functional>
+#include <memory>
 
 #include "midiinput.h"
 
@@ -59,24 +61,35 @@ constexpr int kSpecCount = (int)(sizeof(kSpecs) / sizeof(kSpecs[0]));
 const char *const kGroupOrder[] = { "OSCILLATORS", "FILTER", "AMP ENVELOPE",
                                     "FILTER ENVELOPE", "LFO", "OUTPUT" };
 
-bool runCtl(const QString &prog, const QStringList &args, QString *out, int *rc)
+}  // namespace
+
+ParamControl::ParamControl(int idx, QString key, QString label, QString kind, double min, double max,
+                           int decimals, QString unit, bool logScale, QStringList choices,
+                           double def, double value, QObject *parent)
+    : QObject(parent), m_idx(idx), m_key(std::move(key)), m_label(std::move(label)),
+      m_kind(std::move(kind)), m_unit(std::move(unit)), m_min(min), m_max(max), m_def(def),
+      m_value(value), m_decimals(decimals), m_log(logScale), m_choices(std::move(choices))
 {
-    QProcess p;
-    p.start(prog, args);
-    if (!p.waitForStarted(500)) return false;
-    if (!p.waitForFinished(2500)) { p.kill(); p.waitForFinished(300); return false; }
-    if (out) *out = QString::fromLocal8Bit(p.readAllStandardOutput());
-    if (rc) *rc = p.exitCode();
-    return true;
 }
 
-}  // namespace
+void ParamControl::setValue(double v)
+{
+    if (m_value == v) return;
+    m_value = v;
+    emit valueChanged();
+}
 
 SynthModel::SynthModel(QObject *parent) : QObject(parent)
 {
     hurukey_params_default(&m_p);
 
+    for (int b = 0; b < HUK_BINS; ++b) {
+        m_inSpec.append(-120.0);
+        m_outSpec.append(-120.0);
+    }
+
     char path[512];
+    bool sharedInitialised = false;
     if (hurukey_shared_default_path(path, sizeof(path)) == 0) {
         m_sharedPath = QString::fromLocal8Bit(path);
         m_sh = hurukey_shared_open(path, 1);
@@ -84,9 +97,64 @@ SynthModel::SynthModel(QObject *parent) : QObject(parent)
             if (hurukey_shared_initialised(m_sh)) {
                 HukParams loaded;
                 if (hurukey_shared_read_params(m_sh, &loaded)) m_p = loaded;
+                sharedInitialised = true;
             } else {
                 hurukey_shared_write_params(m_sh, &m_p);
             }
+        }
+    }
+
+    /* Preset persistence: the shared file only lives for this boot session,
+     * so when it is fresh (first run after login) restore the last patch
+     * from the preset file. When the shared file already has values it is
+     * the source of truth (the CLI may have edited it) and the preset file
+     * is only written, via the debounced autosave below. */
+    {
+        char presetPath[512];
+        if (hurukey_preset_default_path(presetPath, sizeof(presetPath)) == 0)
+            m_presetPath = QString::fromLocal8Bit(presetPath);
+    }
+    if (!sharedInitialised && !m_presetPath.isEmpty()) {
+        HukParams preset = m_p;
+        if (hurukey_params_load_file(m_presetPath.toLocal8Bit().constData(), &preset) > 0) {
+            m_p = preset;
+            writeShared();
+        }
+    }
+    m_presetSave.setSingleShot(true);
+    m_presetSave.setInterval(600);
+    connect(&m_presetSave, &QTimer::timeout, this, &SynthModel::savePreset);
+
+    /* Build the per-parameter control objects once, with their initial
+     * values from m_p (shared file / preset). QML binds to each control's
+     * value property, so edits notify just that control and the panel
+     * delegates are never recreated. */
+    {
+        HukParams defs;
+        hurukey_params_default(&defs);
+        for (int i = 0; i < kSpecCount; ++i) {
+            const ParamSpec &s = kSpecs[i];
+            QStringList choices;
+            if (s.choices && *s.choices)
+                choices = QString::fromLatin1(s.choices).split(QLatin1Char('|'));
+            auto *ctrl = new ParamControl(
+                s.idx, QString::fromLatin1(s.key), QString::fromLatin1(s.label),
+                QString::fromLatin1(s.kind), s.min, s.max, s.decimals,
+                QString::fromLatin1(s.unit), s.logScale, choices,
+                (double)defs.v[s.idx], (double)m_p.v[s.idx], this);
+            m_controls.insert(ctrl->key(), ctrl);
+        }
+        for (const char *gname : kGroupOrder) {
+            QVariantList ctrls;
+            for (int i = 0; i < kSpecCount; ++i) {
+                if (std::strcmp(kSpecs[i].group, gname) != 0) continue;
+                ctrls.append(QVariant::fromValue<QObject *>(
+                    m_controls.value(QString::fromLatin1(kSpecs[i].key))));
+            }
+            QVariantMap g;
+            g.insert(QStringLiteral("name"), QString::fromLatin1(gname));
+            g.insert(QStringLiteral("controls"), ctrls);
+            m_groupsCache.append(g);
         }
     }
 
@@ -104,8 +172,8 @@ SynthModel::SynthModel(QObject *parent) : QObject(parent)
     m_chainPoll.setInterval(3000);
     connect(&m_chainPoll, &QTimer::timeout, this, &SynthModel::refreshChain);
     m_chainPoll.start();
-    /* Synchronous so `hurukey-gui --status` (printed before the event loop) and
-     * the first painted frame already show the real chain state. */
+    /* Async (never blocks the GUI thread on a ctl script); --status waits
+     * for chainReady() in main. */
     refreshChain();
 
     if (m_midiEnabled) {
@@ -115,39 +183,29 @@ SynthModel::SynthModel(QObject *parent) : QObject(parent)
 
 SynthModel::~SynthModel()
 {
+    if (m_presetSave.isActive()) savePreset(); /* flush a pending autosave */
+    /* Kill any in-flight chain processes cleanly: destroying a running
+     * QProcess warns and can leave the child behind. Disconnect first so
+     * the finished handlers don't run against a half-destroyed model. */
+    for (QProcess **slot : { &m_chainProc, &m_ctlProc }) {
+        QProcess *proc = *slot;
+        if (!proc) continue;
+        *slot = nullptr;
+        proc->disconnect(this);
+        proc->kill();
+        proc->waitForFinished(500);
+        delete proc;
+    }
     if (m_midi) m_midi->stop();
     if (m_sh) hurukey_shared_close(m_sh);
 }
 
 QVariantList SynthModel::groups() const
 {
-    QVariantList out;
-    for (const char *gname : kGroupOrder) {
-        QVariantList ctrls;
-        for (int i = 0; i < kSpecCount; ++i) {
-            const ParamSpec &s = kSpecs[i];
-            if (std::strcmp(s.group, gname) != 0) continue;
-            QVariantMap m;
-            m.insert(QStringLiteral("key"), QString::fromLatin1(s.key));
-            m.insert(QStringLiteral("label"), QString::fromLatin1(s.label));
-            m.insert(QStringLiteral("kind"), QString::fromLatin1(s.kind));
-            m.insert(QStringLiteral("min"), s.min);
-            m.insert(QStringLiteral("max"), s.max);
-            m.insert(QStringLiteral("decimals"), s.decimals);
-            m.insert(QStringLiteral("unit"), QString::fromLatin1(s.unit));
-            m.insert(QStringLiteral("log"), s.logScale);
-            m.insert(QStringLiteral("value"), (double)m_p.v[s.idx]);
-            QStringList choices;
-            if (s.choices && *s.choices) choices = QString::fromLatin1(s.choices).split(QLatin1Char('|'));
-            m.insert(QStringLiteral("choices"), choices);
-            ctrls.append(m);
-        }
-        QVariantMap g;
-        g.insert(QStringLiteral("name"), QString::fromLatin1(gname));
-        g.insert(QStringLiteral("controls"), ctrls);
-        out.append(g);
-    }
-    return out;
+    /* Built once in the constructor from ParamControl objects; their
+     * individual valueChanged signals drive QML updates without ever
+     * resetting the model (which would recreate every delegate). */
+    return m_groupsCache;
 }
 
 void SynthModel::setStatus(const QString &s)
@@ -172,19 +230,24 @@ void SynthModel::writeShared()
     if (m_sh) hurukey_shared_write_params(m_sh, &m_p);
 }
 
+void SynthModel::savePreset()
+{
+    if (m_presetPath.isEmpty()) return;
+    hurukey_params_save_file(&m_p, m_presetPath.toLocal8Bit().constData());
+}
+
 void SynthModel::setParam(const QString &key, double value)
 {
-    for (int i = 0; i < kSpecCount; ++i) {
-        if (key == QLatin1String(kSpecs[i].key)) {
-            const int idx = kSpecs[i].idx;
-            if (m_p.v[idx] == (float)value) return;
-            m_p.v[idx] = (float)value;
-            hurukey_params_clamp(&m_p);
-            writeShared();
-            emit paramsChanged();
-            return;
-        }
-    }
+    if (!std::isfinite(value)) return;
+    ParamControl *ctrl = m_controls.value(key, nullptr);
+    if (!ctrl) return;
+    const int idx = ctrl->index();
+    if (m_p.v[idx] == (float)value) return;
+    m_p.v[idx] = (float)value;
+    hurukey_params_clamp(&m_p);
+    ctrl->setValue((double)m_p.v[idx]);
+    writeShared();
+    m_presetSave.start(); /* debounced preset autosave */
 }
 
 double SynthModel::param(const QString &key) const
@@ -197,8 +260,10 @@ double SynthModel::param(const QString &key) const
 void SynthModel::resetParams()
 {
     hurukey_params_default(&m_p);
+    for (ParamControl *ctrl : m_controls)
+        ctrl->setValue((double)m_p.v[ctrl->index()]);
     writeShared();
-    emit paramsChanged();
+    m_presetSave.start();
 }
 
 bool SynthModel::pushEvent(const HukEvent &e)
@@ -212,7 +277,7 @@ void SynthModel::noteOn(int note, int velocity)
     if (note < 0 || note > 127) return;
     if (velocity < 1) velocity = 1;
     if (velocity > 127) velocity = 127;
-    HukEvent e = { HUK_EV_NOTE_ON, (uint32_t)note, (uint32_t)velocity };
+    HukEvent e = { HUK_EV_NOTE_ON, (uint32_t)note, (uint32_t)velocity, 0 };
     pushEvent(e);
     emit noteActivity(note, true);
 }
@@ -220,14 +285,14 @@ void SynthModel::noteOn(int note, int velocity)
 void SynthModel::noteOff(int note)
 {
     if (note < 0 || note > 127) return;
-    HukEvent e = { HUK_EV_NOTE_OFF, (uint32_t)note, 0 };
+    HukEvent e = { HUK_EV_NOTE_OFF, (uint32_t)note, 0, 0 };
     pushEvent(e);
     emit noteActivity(note, false);
 }
 
 void SynthModel::allNotesOff()
 {
-    HukEvent e = { HUK_EV_ALL_OFF, 0, 0 };
+    HukEvent e = { HUK_EV_ALL_OFF, 0, 0, 0 };
     pushEvent(e);
 }
 
@@ -270,6 +335,9 @@ void SynthModel::poll()
     const double limDb = m_sh->lim_gain_db;
     const int voices = m_sh->voices;
     const double lfo = m_sh->lfo_value;
+    float inBins[HUK_BINS], outBins[HUK_BINS];
+    std::memcpy(inBins, m_sh->in_bins_db, sizeof(inBins));
+    std::memcpy(outBins, m_sh->out_bins_db, sizeof(outBins));
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     const unsigned s2 = __atomic_load_n(&m_sh->pseq, __ATOMIC_RELAXED);
     if (s1 != s2) return;
@@ -282,29 +350,82 @@ void SynthModel::poll()
     if (std::fabs(limDb - m_limiterDb) > 0.02) { m_limiterDb = limDb; changed = true; }
     if (voices != m_voices) { m_voices = voices; changed = true; }
     if (std::fabs(lfo - m_lfo) > 0.005) { m_lfo = lfo; changed = true; }
+    bool specChanged = false;
+    for (int b = 0; b < HUK_BINS; ++b) {
+        if (std::fabs((double)inBins[b] - m_inSpec.at(b).toDouble()) > 0.5 ||
+            std::fabs((double)outBins[b] - m_outSpec.at(b).toDouble()) > 0.5)
+            specChanged = true;
+    }
+    if (specChanged) {
+        for (int b = 0; b < HUK_BINS; ++b) {
+            m_inSpec[b] = (double)inBins[b];
+            m_outSpec[b] = (double)outBins[b];
+        }
+        changed = true;
+    }
     if (changed) emit meterChanged();
 }
 
 void SynthModel::refreshChain()
 {
-    if (m_chainBusy || m_ctlProc) return;
-    QString out;
-    int rc = 1;
-    const bool ok = runCtl(QStringLiteral("hururack"), { QStringLiteral("--slot-of"),
-                                                        QStringLiteral("hurukey_synth") }, &out, &rc);
-    const bool racked = ok && rc == 0;
-    if (racked != m_racked) { m_racked = racked; emit chainChanged(); }
+    if (m_chainBusy || m_ctlProc || m_chainProc) return;
+    m_chainStage = 1;
+    startChainQuery(QStringLiteral("hururack"),
+                    { QStringLiteral("--slot-of"), QStringLiteral("hurukey_synth") });
+}
 
-    bool on = false;
-    const QString prog = racked ? QStringLiteral("hururack-ctl") : QStringLiteral("hurukey-ctl");
-    if (runCtl(prog, { QStringLiteral("status") }, &out, &rc) && rc == 0) {
-        const QStringList lines = out.split(QLatin1Char('\n'));
-        for (const QString &line : lines) {
-            if (line.startsWith(QLatin1String("conf:")) && !line.contains(QLatin1String("(none)")))
-                on = true;
+/* One step of the two-process chain query (hururack --slot-of, then the
+ * matching ctl's status), run asynchronously so a slow or hung ctl script
+ * can never freeze the GUI thread. A 3 s watchdog kills a hung child and
+ * counts it as a failed (rc != 0) query. Exactly one of finished /
+ * FailedToStart completes the step, guarded by the shared `done` flag. */
+void SynthModel::startChainQuery(const QString &prog, const QStringList &args)
+{
+    QProcess *p = new QProcess(this);
+    m_chainProc = p;
+    auto done = std::make_shared<bool>(false);
+    std::function<void(int)> finish = [this, p, done](int rc) {
+        if (*done) return;
+        *done = true;
+        if (m_chainProc == p) m_chainProc = nullptr;
+        const QString out = QString::fromLocal8Bit(p->readAllStandardOutput());
+        const int stage = m_chainStage;
+        p->deleteLater();
+        if (stage == 1) {
+            const bool racked = (rc == 0);
+            if (racked != m_racked) { m_racked = racked; emit chainChanged(); }
+            m_chainStage = 2;
+            startChainQuery(racked ? QStringLiteral("hururack-ctl") : QStringLiteral("hurukey-ctl"),
+                            { QStringLiteral("status") });
+            return;
         }
-    }
-    if (on != m_chainOn) { m_chainOn = on; emit chainChanged(); }
+        bool on = false;
+        if (rc == 0) {
+            const QStringList lines = out.split(QLatin1Char('\n'));
+            for (const QString &line : lines) {
+                if (line.startsWith(QLatin1String("conf:")) &&
+                    !line.contains(QLatin1String("(none)")))
+                    on = true;
+            }
+        }
+        if (on != m_chainOn) { m_chainOn = on; emit chainChanged(); }
+        m_chainStage = 0;
+        emit chainReady();
+    };
+    connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+            [finish](int rc, QProcess::ExitStatus status) {
+                finish(status == QProcess::NormalExit ? rc : -1);
+            });
+    connect(p, &QProcess::errorOccurred, this,
+            [finish](QProcess::ProcessError err) {
+                if (err == QProcess::FailedToStart) finish(-1);
+            });
+    QTimer *watchdog = new QTimer(p);
+    watchdog->setSingleShot(true);
+    watchdog->setInterval(3000);
+    connect(watchdog, &QTimer::timeout, p, [p]() { p->kill(); });
+    watchdog->start();
+    p->start(prog, args);
 }
 
 void SynthModel::toggleChain()

@@ -23,6 +23,7 @@ private slots:
     void noteEventsThroughShared();
     void octaveAndNoteNames();
     void seqEventConversion();
+    void metersPollAndPresetAutosave();
     void chainToggleStandalone();
     void chainToggleRacked();
 
@@ -41,6 +42,7 @@ void GuiTests::init()
     qputenv("XDG_CONFIG_HOME", (m_tmp->path() + "/config").toUtf8());
     qputenv("XDG_RUNTIME_DIR", m_tmp->path().toUtf8());
     qunsetenv("HURUKEY_SHARED");
+    qunsetenv("HURUKEY_PRESET");
     qputenv("HURUKEY_NO_MIDI", "1");
     qputenv("PATH", (m_tmp->path() + "/bin:" + QString::fromLocal8Bit(m_oldPath)).toUtf8());
     QDir().mkpath(m_tmp->path() + "/bin");
@@ -167,10 +169,12 @@ void GuiTests::seqEventConversion()
     ev.type = SNDRV_SEQ_EVENT_NOTEON;
     ev.data.note.note = 60;
     ev.data.note.velocity = 100;
+    ev.data.note.channel = 3;
     QVERIFY(MidiInput::eventFromSeq(ev, &out));
     QCOMPARE(out.type, (uint32_t)HUK_EV_NOTE_ON);
     QCOMPARE(out.a, 60u);
     QCOMPARE(out.b, 100u);
+    QCOMPARE(out.ch, 3u);
 
     ev.data.note.velocity = 0; // running-status note off
     QVERIFY(MidiInput::eventFromSeq(ev, &out));
@@ -186,8 +190,13 @@ void GuiTests::seqEventConversion()
 
     ev.data.control.param = 123;
     ev.data.control.value = 0;
+    ev.data.control.channel = 2;
     QVERIFY(MidiInput::eventFromSeq(ev, &out));
-    QCOMPARE(out.type, (uint32_t)HUK_EV_ALL_OFF);
+    /* CC123 stays a CONTROL event carrying its channel; the DSP applies
+     * all-notes-off per channel (and CC120 separately as sound-off). */
+    QCOMPARE(out.type, (uint32_t)HUK_EV_CONTROL);
+    QCOMPARE(out.a, 123u);
+    QCOMPARE(out.ch, 2u);
 
     ev.type = SNDRV_SEQ_EVENT_PITCHBEND;
     ev.data.control.value = 0;
@@ -216,7 +225,9 @@ void GuiTests::chainToggleStandalone()
                 "  off) echo 'hurukey chain disabled' ;;\n"
                 "esac");
     SynthModel m;
+    QSignalSpy readySpy(&m, &SynthModel::chainReady);
     m.refreshChain();
+    QTRY_COMPARE(readySpy.count(), 1); /* async chain query completed */
     QVERIFY(!m.racked());
     QVERIFY(!m.chainOn());
     m.setStatus(QString()); // unused
@@ -241,13 +252,49 @@ void GuiTests::chainToggleRacked()
                 "  on) echo 'hururack chain enabled' ;;\n"
                 "esac");
     SynthModel m;
+    QSignalSpy readySpy(&m, &SynthModel::chainReady);
     m.refreshChain();
+    QTRY_COMPARE(readySpy.count(), 1); /* async chain query completed */
     QVERIFY(m.racked());
     QVERIFY(m.chainOn());
     m.toggleChain();
     QTRY_VERIFY(!m.chainBusy());
     QVERIFY(!m.chainOn());
     QVERIFY(m.status().contains(QStringLiteral("disabled")));
+}
+
+void GuiTests::metersPollAndPresetAutosave()
+{
+    SynthModel m;
+    QVERIFY(m.sharedOpen());
+
+    /* pollNow() picks up a published meter snapshot without the poll timer
+     * (this is what --status relies on). */
+    HurukeyShared *sh = hurukey_shared_open(m.sharedPath().toLocal8Bit().constData(), 0);
+    QVERIFY(sh);
+    unsigned s = __atomic_load_n(&sh->pseq, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&sh->pseq, s + 1, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    sh->running = 1;
+    sh->voices = 3;
+    sh->lim_gain_db = -2.5f;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(&sh->pseq, s + 2, __ATOMIC_RELEASE);
+    m.pollNow();
+    QCOMPARE(m.voices(), 3);
+    QVERIFY(m.engineRunning());
+    QCOMPARE(m.limiterDb(), -2.5);
+    hurukey_shared_close(sh);
+
+    /* Edits autosave (debounced) to the preset file, creating its directory. */
+    QVERIFY(!m.presetPath().isEmpty());
+    m.setParam(QStringLiteral("cutoff"), 4321.0);
+    auto fileHasCutoff = [&m]() {
+        QFile f(m.presetPath());
+        if (!f.open(QIODevice::ReadOnly)) return false;
+        return QString::fromUtf8(f.readAll()).contains(QStringLiteral("cutoff = 4321"));
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(fileHasCutoff(), 4000);
 }
 
 QTEST_MAIN(GuiTests)

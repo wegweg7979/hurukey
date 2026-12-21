@@ -17,6 +17,7 @@
 typedef struct {
     int active;
     int note;
+    int chan;             /* MIDI channel that owns this voice, 0..15 */
     int sustained;
     int stage_amp;      /* 0 idle, 1 attack, 2 decay, 3 sustain, 4 release */
     int stage_filt;
@@ -37,10 +38,13 @@ typedef struct {
     HukParams prm;
 
     /* smoothed globals */
-    float master_s, cutoff_s, bend_s;
+    float master_s, cutoff_s;
+    float cc7_s, cc7_tgt; /* CC7 channel volume 0..1 (multiplies master) */
+    float bend_s[16];     /* smoothed pitch bend per MIDI channel (semitones) */
+    float bend_tgt[16];   /* bend targets set by events */
+    int sustain_ch[16];   /* CC64 pedal state per channel */
     double lfo_phase;
     float lfo_value;
-    int sustain;
 
     HukVoice voice[HUK_MAX_VOICES];
     unsigned long long note_counter;

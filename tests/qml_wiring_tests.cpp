@@ -95,6 +95,12 @@ void QmlWiringTests::clickChoiceAndDragKnob()
     QTest::qWait(100);
     QVERIFY2(m.param(QStringLiteral("cutoff")) > before * 1.05,
              qPrintable(QString("cutoff %1 -> %2").arg(before).arg(m.param(QStringLiteral("cutoff")))));
+
+    // double-clicking the knob resets it to the factory default
+    c = knob->mapToScene(QPointF(knob->width() / 2, 40));
+    QTest::mouseDClick(window, Qt::LeftButton, Qt::NoModifier, c.toPoint());
+    QTest::qWait(100);
+    QCOMPARE(m.param(QStringLiteral("cutoff")), 3500.0);
 }
 
 void QmlWiringTests::keyboardMouseAndKeys()
@@ -141,6 +147,23 @@ void QmlWiringTests::keyboardMouseAndKeys()
     QCOMPARE(spy.at(0).at(0).toInt(), 72);
     QTest::keyRelease(window, Qt::Key_Z);
     QTest::qWait(60);
+
+    // Octave changed while the key is held: the release must still target
+    // the note that was pressed (72), not the same key at the new octave.
+    spy.clear();
+    QTest::keyPress(window, Qt::Key_Z);
+    QTest::qWait(60);
+    QCOMPARE(spy.count(), 1);
+    QCOMPARE(spy.at(0).at(0).toInt(), 72);
+    QCOMPARE(spy.at(0).at(1).toBool(), true);
+    QTest::keyPress(window, Qt::Key_Minus);
+    QTest::qWait(80);
+    QCOMPARE(m.octave(), 4);
+    QTest::keyRelease(window, Qt::Key_Z);
+    QTest::qWait(60);
+    QCOMPARE(spy.count(), 2);
+    QCOMPARE(spy.at(1).at(0).toInt(), 72);
+    QCOMPARE(spy.at(1).at(1).toBool(), false);
 }
 
 QTEST_MAIN(QmlWiringTests)

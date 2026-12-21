@@ -13,6 +13,7 @@ export XDG_STATE_HOME="$tmp/state"
 export HURUKEY_CTL_DRYRUN=1
 export HURUKEY_CTL_TARGET=dryrun.sink
 export HURUKEY_SHARED="$tmp/live.shared"
+export HURUKEY_PRESET="$tmp/preset.txt"
 mkdir -p "$HOME/.local/bin" "$HOME/.local/lib/ladspa"
 
 cp "$root/bin/hurukey-ctl" "$HOME/.local/bin/hurukey-ctl"
@@ -51,6 +52,22 @@ out=$("$HOME/.local/bin/hurukey" --set cutoff=1000 --set master=0.42 --live 2>&1
 out=$("$HOME/.local/bin/hurukey" --live 2>&1)
 expect 'cutoff = 1000' "$out" "--live reads back the written cutoff"
 expect 'master = 0.42' "$out" "--live reads back the written master"
+
+# a later --set must merge into the live values, not reset the preset
+out=$("$HOME/.local/bin/hurukey" --set master=0.99 --live 2>&1) \
+    || bad "second --set/--live failed: $out"
+out=$("$HOME/.local/bin/hurukey" --live 2>&1)
+expect 'master = 0.99' "$out" "second --set applied"
+expect 'cutoff = 1000' "$out" "--set merges instead of resetting other params"
+
+# preset save/load round-trip through the shared file
+out=$("$HOME/.local/bin/hurukey" --save-preset 2>&1) || bad "--save-preset failed: $out"
+[ -s "$HURUKEY_PRESET" ] && ok "preset file written" || bad "preset file missing/empty"
+out=$("$HOME/.local/bin/hurukey" --live --set cutoff=2000 2>&1) || bad "cutoff change failed: $out"
+out=$("$HOME/.local/bin/hurukey" --load-preset 2>&1) || bad "--load-preset failed: $out"
+out=$("$HOME/.local/bin/hurukey" --live 2>&1)
+expect 'cutoff = 1000' "$out" "--load-preset restores the saved cutoff"
+expect 'master = 0.99' "$out" "--load-preset restores the saved master"
 
 # rack refusal
 mkdir -p "$(dirname "$conf")"

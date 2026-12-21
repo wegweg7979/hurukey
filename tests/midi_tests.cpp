@@ -74,7 +74,7 @@ void MidiTests::sequencerRoundTrip()
     QObject::connect(&midi, &MidiInput::eventReady, [&got](const HukEvent &e) { got.push_back(e); });
 
     auto send = [&](snd_seq_event_type_t type, unsigned char note, unsigned char vel, int ctrl,
-                    int value, bool subscribers) {
+                    int value, bool subscribers, int channel = 0) {
         snd_seq_event ev;
         std::memset(&ev, 0, sizeof(ev));
         ev.type = type;
@@ -89,11 +89,11 @@ void MidiTests::sequencerRoundTrip()
             ev.dest.port = (unsigned char)midi.portId();
         }
         if (type == SNDRV_SEQ_EVENT_NOTEON || type == SNDRV_SEQ_EVENT_NOTEOFF) {
-            ev.data.note.channel = 0;
+            ev.data.note.channel = (unsigned char)channel;
             ev.data.note.note = note;
             ev.data.note.velocity = vel;
         } else {
-            ev.data.control.channel = 0;
+            ev.data.control.channel = (unsigned char)channel;
             ev.data.control.param = (unsigned)ctrl;
             ev.data.control.value = value;
         }
@@ -128,6 +128,13 @@ void MidiTests::sequencerRoundTrip()
     QTRY_COMPARE(got.size(), (size_t)5);
     QCOMPARE(got[4].type, (uint32_t)HUK_EV_PITCH_BEND);
     QCOMPARE(got[4].a, 0u);
+
+    // the MIDI channel is carried through to the HukEvent
+    send(SNDRV_SEQ_EVENT_NOTEON, 65, 90, 0, 0, false, 5);
+    QTRY_COMPARE(got.size(), (size_t)6);
+    QCOMPARE(got[5].type, (uint32_t)HUK_EV_NOTE_ON);
+    QCOMPARE(got[5].a, 65u);
+    QCOMPARE(got[5].ch, 5u);
 
     snd_seq_port_info dpi;
     std::memset(&dpi, 0, sizeof(dpi));

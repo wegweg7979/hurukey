@@ -5,11 +5,15 @@ stereo LADSPA plugin (`hurukey_synth`) plus a Qt6/QML window, live parameters
 and a MIDI event ring in one shared mmap file, and an ALSA-sequencer MIDI
 input (raw ioctl, no libasound).
 
+Building needs a sibling checkout of `../huruverb` — the `glue/` sources
+(mmap/seqlock shared file, spectrum, LADSPA run loop) are shared across the
+suite and referenced in place, not vendored.
+
 ```
 src/hurukey_dsp.*      synth core: 8 voices, 2 oscs, SVF filter, 2 ADSRs, LFO, look-ahead limiter
 src/hurukey_shared.*   shared state file: 23 params (seqlock), MPSC event ring, meters/spectrum
 src/hurukey_ladspa.c   LADSPA wrapper, label hurukey_synth (2 in / 2 out + Bypass)
-src/hurukey_cli.c      hurukey (--emit-conf, --defaults, --live, --note/--raw)
+src/hurukey_cli.c      hurukey (--emit-conf, --defaults, --live, --note, --save/--load-preset)
 src/gui/               hurukey-gui: SynthModel, MidiInput, Main.qml, Knob.qml, Theme
 bin/hurukey-ctl        standalone sink chain on/off (same pattern as the other plugins)
 bin/ctl-check          hurukey-ctl dry-run checks
@@ -24,15 +28,19 @@ tests/                 Qt tests: model, QML wiring (clicks/keys), real ALSA sequ
 
 * 2 oscillators: sine / square / saw / triangle (square + saw polyBLEP), osc 2 detune in semitones.
 * Per-voice 2-pole state-variable filter LP/HP/BP/off, cutoff 20 Hz–20 kHz, resonance, envelope amount.
-* Amp ADSR + filter ADSR (linear attack, exponential decay/release), velocity scales the amp.
+* Amp ADSR + filter ADSR (linear attack; exponential decay/release segments reach
+  ~99.9% of the target in the labelled ms), velocity scales the amp (sqrt curve).
 * Global LFO: sine / triangle / square, 0.05–20 Hz, depth to pitch (cents) and cutoff (octaves).
 * 8-voice polyphony, retrigger same note, steal releasing voice first then oldest.
-* MIDI: note on/off (velocity 0 = off), pitch bend (±2 st), CC64 sustain, CC120/123 all sound/notes off.
+* MIDI: note on/off (velocity 0 = off), pitch bend (±2 st, per channel, smoothed),
+  CC64 sustain (per channel), CC7 volume, CC120 all-sound-off (immediate) /
+  CC123 all-notes-off releasing (per channel).
 * Output: input passes through at unity and the synth is added on top, then master volume
   and a 5 ms look-ahead brickwall limiter (ceiling −12..0 dBFS, 60 ms release, hard clamp).
   Bypass is bit-exact pass-through (no synth, no delay); active path adds 5 ms latency to the
   passthrough.
-* Live params smooth over ~10 ms (master, cutoff); everything else applies immediately.
+* Live params smooth over ~10 ms (master, cutoff, bend, sustain levels, CC7);
+  everything else applies immediately.
 
 ## MIDI
 
@@ -44,6 +52,20 @@ The on-screen keyboard and the computer keys (`Z S X D C V G B H N J M` + `Q 2 W
 
 MIDI enters the plugin through the shared ring (`HukEvent`: note on/off, bend, CC, all-off),
 consumed at the start of every audio chunk (≤512 frames → ≤10.7 ms at 48 kHz).
+
+## Presets
+
+The GUI debounced-autosaves every edit to `$HURUKEY_PRESET` (default
+`~/.config/hurukey/preset.txt`) and restores it on the first run of a boot
+session, when the shared file is fresh. The same file is manageable from the
+CLI (preset files are the `--defaults` KEY=VALUE format):
+
+```
+hurukey --save-preset [FILE]
+hurukey --load-preset [FILE]   # merges the file's keys into the live params
+```
+
+Double-clicking a knob resets it to its factory default; shift-drag is fine.
 
 ## Using it with the rack
 
@@ -68,7 +90,9 @@ hardware sink.
 hurukey --emit-conf [--plugin PATH] [--target NAME]   filter-chain block
 hurukey --defaults                                    factory parameters
 hurukey --live [--set KEY=VALUE ...]                  read/write the shared params
-hurukey --note 60 --secs 1 --raw                      render one note (f32le stereo)
+                                                   (--set merges into current values)
+hurukey --save-preset [FILE] / --load-preset [FILE]   preset file <-> shared params
+hurukey --note 60 --secs 1                            render one note (f32le stereo)
 ```
 
 ## Checks

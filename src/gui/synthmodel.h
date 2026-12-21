@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QObject>
 #include <QProcess>
 #include <QString>
@@ -11,12 +12,61 @@
 
 class MidiInput;
 
+// One parameter as a QObject so QML can bind to its value individually.
+// (Returning a fresh QVariantList of maps from groups() on every edit made
+// the QML Repeater destroy and recreate every delegate on each knob tick,
+// which breaks an in-progress drag and churns the whole panel.)
+class ParamControl : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(QString key READ key CONSTANT)
+    Q_PROPERTY(QString label READ label CONSTANT)
+    Q_PROPERTY(QString kind READ kind CONSTANT)
+    Q_PROPERTY(double min READ min CONSTANT)
+    Q_PROPERTY(double max READ max CONSTANT)
+    Q_PROPERTY(int decimals READ decimals CONSTANT)
+    Q_PROPERTY(QString unit READ unit CONSTANT)
+    Q_PROPERTY(bool log READ logScale CONSTANT)
+    Q_PROPERTY(QStringList choices READ choices CONSTANT)
+    Q_PROPERTY(double value READ value WRITE setValue NOTIFY valueChanged)
+    Q_PROPERTY(double def READ def CONSTANT)
+
+public:
+    ParamControl(int idx, QString key, QString label, QString kind, double min, double max,
+                 int decimals, QString unit, bool logScale, QStringList choices,
+                 double def, double value, QObject *parent = nullptr);
+    int index() const { return m_idx; }
+    const QString &key() const { return m_key; }
+    const QString &label() const { return m_label; }
+    const QString &kind() const { return m_kind; }
+    double min() const { return m_min; }
+    double max() const { return m_max; }
+    int decimals() const { return m_decimals; }
+    const QString &unit() const { return m_unit; }
+    bool logScale() const { return m_log; }
+    const QStringList &choices() const { return m_choices; }
+    double value() const { return m_value; }
+    double def() const { return m_def; }
+    void setValue(double v);
+
+signals:
+    void valueChanged();
+
+private:
+    int m_idx;
+    QString m_key, m_label, m_kind, m_unit;
+    double m_min, m_max, m_def, m_value;
+    int m_decimals;
+    bool m_log;
+    QStringList m_choices;
+};
+
 // SynthModel — the window's view of the hurukey shared file: parameters,
 // MIDI event ring, meters, and the chain button (rack-aware).
 class SynthModel : public QObject
 {
     Q_OBJECT
-    Q_PROPERTY(QVariantList groups READ groups NOTIFY paramsChanged)
+    Q_PROPERTY(QVariantList groups READ groups CONSTANT)
     Q_PROPERTY(bool chainOn READ chainOn NOTIFY chainChanged)
     Q_PROPERTY(bool chainBusy READ chainBusy NOTIFY chainChanged)
     Q_PROPERTY(bool racked READ racked NOTIFY chainChanged)
@@ -30,6 +80,9 @@ class SynthModel : public QObject
     Q_PROPERTY(QStringList midiPorts READ midiPorts NOTIFY midiChanged)
     Q_PROPERTY(QString status READ status WRITE setStatus NOTIFY statusChanged)
     Q_PROPERTY(QString sharedPath READ sharedPath CONSTANT)
+    Q_PROPERTY(QString presetPath READ presetPath CONSTANT)
+    Q_PROPERTY(QVariantList inSpectrum READ inSpectrum NOTIFY meterChanged)
+    Q_PROPERTY(QVariantList outSpectrum READ outSpectrum NOTIFY meterChanged)
     Q_PROPERTY(int octave READ octave WRITE setOctave NOTIFY octaveChanged)
     // Tests / headless callers can turn off the ALSA listener.
     Q_PROPERTY(bool midiEnabled READ midiEnabled WRITE setMidiEnabled NOTIFY midiChanged)
@@ -53,6 +106,14 @@ public:
     QString status() const { return m_status; }
     void setStatus(const QString &s);
     QString sharedPath() const { return m_sharedPath; }
+    QString presetPath() const { return m_presetPath; }
+    QVariantList inSpectrum() const { return m_inSpec; }
+    QVariantList outSpectrum() const { return m_outSpec; }
+    /* Read one meter snapshot from the shared file now (for --status, which
+     * prints before the event loop / poll timer ever runs). */
+    void pollNow() { poll(); }
+    /* Write the current parameters to the preset file immediately. */
+    void savePreset();
     int octave() const { return m_octave; }
     void setOctave(int o);
     bool midiEnabled() const { return m_midiEnabled; }
@@ -74,8 +135,8 @@ public:
     bool sharedOpen() const { return m_sh != nullptr; }
 
 signals:
-    void paramsChanged();
     void chainChanged();
+    void chainReady(); /* an async refreshChain query has completed */
     void meterChanged();
     void midiChanged();
     void statusChanged();
@@ -88,10 +149,18 @@ private slots:
 private:
     void writeShared();
     void connectMidi();
+    void startChainQuery(const QString &prog, const QStringList &args);
 
     HurukeyShared *m_sh = nullptr;
     QString m_sharedPath;
+    QString m_presetPath;
+    QHash<QString, ParamControl *> m_controls;
+    QVariantList m_groupsCache;
+    QTimer m_presetSave;
     HukParams m_p;
+    QVariantList m_inSpec, m_outSpec;
+    QProcess *m_chainProc = nullptr;
+    int m_chainStage = 0; /* 1 = hururack --slot-of, 2 = ctl status */
     MidiInput *m_midi = nullptr;
     bool m_midiEnabled = true;
 

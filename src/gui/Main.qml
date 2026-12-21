@@ -13,6 +13,8 @@ ApplicationWindow {
     color: theme.background
     property var synthRef: synth
     property var heldNotes: ({})
+    property var heldByKey: ({})   // computer key code -> note pressed at the time
+    property var extNotes: ({})    // notes held via external MIDI (activity signal)
     property int keyVelocity: 100
 
     function fmtDb(v) { return (v > -95 ? v.toFixed(1) : "-inf") + " dB" }
@@ -30,6 +32,17 @@ ApplicationWindow {
         delete heldNotes[note]
         heldNotes = heldNotes
         synth.noteOff(note)
+    }
+    function releaseAllKeys() {
+        for (const k in heldNotes)
+            synth.noteOff(parseInt(k))
+        heldNotes = ({})
+        heldByKey = ({})
+    }
+    function setExtNote(note, on) {
+        if (on) extNotes[note] = true
+        else delete extNotes[note]
+        extNotes = extNotes
     }
 
     function keyForCode(code) {
@@ -64,16 +77,31 @@ ApplicationWindow {
 
     onClosing: function(close) { synth.allNotesOff() }
 
+    // Light the on-screen keys for notes played on a real MIDI keyboard too.
+    Connections {
+        target: synth
+        function onNoteActivity(note, on) { win.setExtNote(note, on) }
+    }
+
     Item {
         id: keyCatcher
         anchors.fill: parent
         focus: true
 
+        // Losing focus while a key is down can swallow the key release;
+        // silence everything we are holding instead of droning forever.
+        onActiveFocusChanged: if (!activeFocus) win.releaseAllKeys()
+
         Keys.onPressed: function(event) {
             if (event.isAutoRepeat) return
             const semi = win.keyForCode(event.key)
             if (semi >= 0) {
-                win.pressKey(win.keyNote(semi))
+                const note = win.keyNote(semi)
+                // Remember the note for this key code: the octave can be
+                // changed while the key is held, and the release must
+                // target the note that was actually pressed.
+                win.heldByKey[event.key] = note
+                win.pressKey(note)
                 event.accepted = true
                 return
             }
@@ -89,7 +117,9 @@ ApplicationWindow {
             if (event.isAutoRepeat) return
             const semi = win.keyForCode(event.key)
             if (semi >= 0) {
-                win.releaseKey(win.keyNote(semi))
+                const pressed = win.heldByKey[event.key]
+                delete win.heldByKey[event.key]
+                win.releaseKey(pressed !== undefined ? pressed : win.keyNote(semi))
                 event.accepted = true
             }
         }
@@ -247,6 +277,7 @@ ApplicationWindow {
                                             unit: cell.c.unit
                                             logScale: cell.c.log
                                             value: cell.c.value
+                                            defValue: cell.c.def !== undefined ? cell.c.def : 0
                                             onEdited: function(v) { synth.setParam(cell.c.key, v) }
                                         }
 
@@ -281,7 +312,10 @@ ApplicationWindow {
                                                         border.color: selected ? theme.accent : theme.muted
                                                         Text {
                                                             anchors.centerIn: parent
+                                                            width: parent.width - 4
                                                             text: modelData
+                                                            elide: Text.ElideRight
+                                                            horizontalAlignment: Text.AlignHCenter
                                                             font.family: theme.fontFamily
                                                             font.pixelSize: 10
                                                             color: selected ? theme.darkBackground : theme.foreground
@@ -299,6 +333,59 @@ ApplicationWindow {
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // ---------------- spectrum ----------------
+            // The plugin already computes and publishes in/out spectra;
+            // draw them instead of throwing the analysis away.
+            Item {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 54
+                Layout.leftMargin: 8
+                Layout.rightMargin: 8
+                Layout.bottomMargin: 4
+
+                Rectangle {
+                    anchors.fill: parent
+                    color: theme.darkerBackground
+                    border.color: theme.lighterBackground
+                    radius: 4
+                }
+                Canvas {
+                    id: spectrum
+                    objectName: "spectrum"
+                    anchors.fill: parent
+
+                    function frac(db) {
+                        const f = (db + 120) / 120
+                        return Math.max(0, Math.min(1, f))
+                    }
+                    onPaint: {
+                        const ctx = getContext("2d")
+                        ctx.reset()
+                        const inB = synth.inSpectrum || []
+                        const outB = synth.outSpectrum || []
+                        const n = Math.min(inB.length, outB.length)
+                        if (n < 1 || width < 2 || height < 2) return
+                        const bw = width / n
+                        for (let i = 0; i < n; ++i) {
+                            const ih = frac(inB[i]) * (height - 6)
+                            if (ih > 1) {
+                                ctx.fillStyle = theme.muted
+                                ctx.fillRect(i * bw, height - ih, bw, ih)
+                            }
+                            const oh = frac(outB[i]) * (height - 6)
+                            if (oh > 1) {
+                                ctx.fillStyle = theme.accent
+                                ctx.fillRect(i * bw + bw * 0.15, height - oh, bw * 0.7, oh)
+                            }
+                        }
+                    }
+                    Connections {
+                        target: synth
+                        function onMeterChanged() { spectrum.requestPaint() }
                     }
                 }
             }
@@ -334,7 +421,7 @@ ApplicationWindow {
                         readonly property int oct: Math.floor(index / 7)
                         readonly property int semi: keyboard.whiteSemis[index % 7] + 12 * oct
                         readonly property int note: win.keyNote(semi)
-                        readonly property bool down: win.heldNotes[note] === true
+                        readonly property bool down: win.heldNotes[note] === true || win.extNotes[note] === true
                         objectName: "key_" + note
                         x: index * keyboard.kw
                         y: 0
@@ -372,7 +459,7 @@ ApplicationWindow {
                         readonly property int slot: index % 5
                         readonly property int semi: keyboard.blackSemis[slot] + 12 * oct
                         readonly property int note: win.keyNote(semi)
-                        readonly property bool down: win.heldNotes[note] === true
+                        readonly property bool down: win.heldNotes[note] === true || win.extNotes[note] === true
                         objectName: "key_" + note
                         x: (oct * 7 + keyboard.blackAfter[slot] + 1) * keyboard.kw
                            - keyboard.kw * 0.3
@@ -442,7 +529,7 @@ ApplicationWindow {
                         color: synth.engineRunning ? theme.green : theme.muted
                     }
                     Text {
-                        text: "out " + win.fmtDb(synth.levelOut) + "  lim " + synth.limiterDb.toFixed(1) + " dB"
+                        text: "in " + win.fmtDb(synth.levelIn) + "  out " + win.fmtDb(synth.levelOut) + "  lim " + synth.limiterDb.toFixed(1) + " dB"
                         font.family: "monospace"; font.pixelSize: 11
                         color: theme.brightForeground
                     }

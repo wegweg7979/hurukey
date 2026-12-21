@@ -1,10 +1,12 @@
 /* hurukey_shared.c - hurukey's shared state file on top of glue_shared. */
 #include "hurukey_shared.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "glue_shared.h"
@@ -89,12 +91,39 @@ int hurukey_shared_push_event(HurukeyShared *sh, const HukEvent *e)
 {
     if (!sh || !e) return 0;
     int locked = 0;
-    for (int i = 0; i < 2000; ++i) {
+    for (int i = 0; i < 2000 && !locked; ++i) {
         unsigned int expect = 0;
-        if (__atomic_compare_exchange_n(&sh->ev_lock, &expect, 1u, 0,
-                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            locked = 1;
-            break;
+        locked = __atomic_compare_exchange_n(&sh->ev_lock, &expect, 1u, 0,
+                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED) ? 1 : 0;
+    }
+    if (!locked) {
+        /* The lock lives in a shared file that outlives its writers: a
+         * process killed mid-push would wedge it at 1 forever and every
+         * later event would be silently dropped. A live holder owns the
+         * lock for nanoseconds-to-microseconds (one slot copy), so after a
+         * long spin (orders of magnitude longer) still seeing it held,
+         * assume the holder is dead and steal it. Worst case under a
+         * pathological preemption is a lost/duplicated event, versus a
+         * permanently dead MIDI path. */
+        for (int i = 0; i < 100000; ++i) {
+            if (__atomic_load_n(&sh->ev_lock, __ATOMIC_RELAXED) == 0) break;
+        }
+        if (__atomic_load_n(&sh->ev_lock, __ATOMIC_RELAXED) == 0) {
+            for (int i = 0; i < 2000 && !locked; ++i) {
+                unsigned int expect = 0;
+                locked = __atomic_compare_exchange_n(&sh->ev_lock, &expect, 1u, 0,
+                                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED) ? 1 : 0;
+            }
+        } else {
+            unsigned int expect = 1;
+            if (__atomic_compare_exchange_n(&sh->ev_lock, &expect, 0u, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                for (int i = 0; i < 2000 && !locked; ++i) {
+                    unsigned int expect0 = 0;
+                    locked = __atomic_compare_exchange_n(&sh->ev_lock, &expect0, 1u, 0,
+                                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED) ? 1 : 0;
+                }
+            }
         }
     }
     if (!locked) return 0;
@@ -162,10 +191,37 @@ void hurukey_params_default(HukParams *p)
     p->v[HUK_P_CEILING]      = -1.0f;
 }
 
+/* Stable parameter names: the CLI (--defaults/--live/--set) and preset
+ * files all speak these keys, in HUK_P_* order. */
+static const char *const kParamKeys[HUK_PARAM_COUNT] = {
+    "osc1_wave", "osc1_level", "osc2_wave", "osc2_level", "osc2_detune",
+    "filt_type", "cutoff", "resonance", "filt_env_amt",
+    "amp_att", "amp_dec", "amp_sus", "amp_rel",
+    "filt_att", "filt_dec", "filt_sus", "filt_rel",
+    "lfo_wave", "lfo_rate", "lfo_pitch", "lfo_cutoff",
+    "master", "ceiling"
+};
+
+const char *hurukey_param_key(int idx)
+{
+    if (idx < 0 || idx >= HUK_PARAM_COUNT) return "";
+    return kParamKeys[idx];
+}
+
 void hurukey_params_clamp(HukParams *p)
 {
     if (!p) return;
     float *v = p->v;
+    /* NaN/Inf must not survive clamping: every comparison below is false for
+     * NaN, so a single poisoned value would otherwise pass through and wedge
+     * the DSP's smoothed state (cutoff_s, envelopes) forever. Restore the
+     * factory default for any non-finite entry. */
+    {
+        HukParams def;
+        hurukey_params_default(&def);
+        for (int i = 0; i < HUK_PARAM_COUNT; ++i)
+            if (!isfinite(v[i])) v[i] = def.v[i];
+    }
     const float wave2 = 3.0f;
     if (v[HUK_P_OSC1_WAVE] < 0) v[HUK_P_OSC1_WAVE] = 0;
     if (v[HUK_P_OSC1_WAVE] > wave2) v[HUK_P_OSC1_WAVE] = wave2;
@@ -207,4 +263,82 @@ void hurukey_params_clamp(HukParams *p)
     if (v[HUK_P_MASTER] > 1) v[HUK_P_MASTER] = 1;
     if (v[HUK_P_CEILING] < -12) v[HUK_P_CEILING] = -12;
     if (v[HUK_P_CEILING] > 0) v[HUK_P_CEILING] = 0;
+}
+
+int hurukey_preset_default_path(char *buf, size_t n)
+{
+    const char *explicit_path = getenv("HURUKEY_PRESET");
+    if (explicit_path && *explicit_path)
+        return snprintf(buf, n, "%s", explicit_path) < (int)n ? 0 : -1;
+    const char *config = getenv("XDG_CONFIG_HOME");
+    if (config && *config)
+        return snprintf(buf, n, "%s/hurukey/preset.txt", config) < (int)n ? 0 : -1;
+    const char *home = getenv("HOME");
+    if (!home || !*home) return -1;
+    return snprintf(buf, n, "%s/.config/hurukey/preset.txt", home) < (int)n ? 0 : -1;
+}
+
+/* mkdir -p for the preset file's parent directory (best effort). */
+static void make_parent_dirs(const char *path)
+{
+    char buf[768];
+    const size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(buf)) return;
+    memcpy(buf, path, len + 1);
+    for (char *slash = strchr(buf + 1, '/'); slash; slash = strchr(slash + 1, '/')) {
+        *slash = '\0';
+        (void)mkdir(buf, 0755);
+        *slash = '/';
+    }
+}
+
+int hurukey_params_save_file(const HukParams *p, const char *path)
+{
+    if (!p || !path || !*path) return -1;
+    make_parent_dirs(path);
+    HukParams clamped = *p;
+    hurukey_params_clamp(&clamped);
+    char tmp[768];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+    if (tn < 0 || tn >= (int)sizeof(tmp)) return -1;
+    FILE *f = fopen(tmp, "w");
+    if (!f) return -1;
+    for (int k = 0; k < HUK_PARAM_COUNT; ++k)
+        fprintf(f, "%s = %g\n", hurukey_param_key(k), (double)clamped.v[k]);
+    if (fclose(f) != 0) { unlink(tmp); return -1; }
+    if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
+    return 0;
+}
+
+int hurukey_params_load_file(const char *path, HukParams *out)
+{
+    if (!path || !out) return -1;
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    int applied = 0;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        const char *key = line;
+        while (*key && isspace((unsigned char)*key)) ++key;
+        const char *kend = eq;
+        while (kend > key && isspace((unsigned char)kend[-1])) --kend;
+        const size_t kl = (size_t)(kend - key);
+        if (kl == 0) continue;
+        int found = -1;
+        for (int k = 0; k < HUK_PARAM_COUNT; ++k) {
+            const char *name = hurukey_param_key(k);
+            if (strlen(name) == kl && !strncmp(name, key, kl)) found = k;
+        }
+        if (found < 0) continue;
+        char *end = NULL;
+        const double value = strtod(eq + 1, &end);
+        if (end == eq + 1 || !isfinite(value)) continue;
+        out->v[found] = (float)value;
+        ++applied;
+    }
+    fclose(f);
+    hurukey_params_clamp(out);
+    return applied;
 }

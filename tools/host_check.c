@@ -128,7 +128,7 @@ int main(int argc, char **argv)
 
     /* 3. MIDI note through the shared ring makes sound; meter moves */
     float in_level_before = sh->out_level_db;
-    HukEvent on = { HUK_EV_NOTE_ON, 69, 127 };
+    HukEvent on = { HUK_EV_NOTE_ON, 69, 127, 0 };
     CHECK(hurukey_shared_push_event(sh, &on) == 1, "push note-on failed");
     double syn_rms = 0;
     int seen_voices = 0;
@@ -165,7 +165,7 @@ int main(int argc, char **argv)
     CHECK(silent_rms < 0.002, "master 0 still makes sound (rms %.5f)", silent_rms);
     printf("ok  live master=0 silences synth (rms %.5f), voices still %d\n", silent_rms, sh->voices);
 
-    HukEvent off = { HUK_EV_ALL_OFF, 0, 0 };
+    HukEvent off = { HUK_EV_ALL_OFF, 0, 0, 0 };
     hurukey_shared_push_event(sh, &off);
     for (int blk = 0; blk < 40; ++blk) {
         memset(inL, 0, sizeof(inL));

@@ -18,7 +18,7 @@
 #include "glue_spectrum.h"
 
 #define HUK_SHARED_MAGIC 0x484B5931u /* "HKY1" */
-#define HUK_SCHEMA       1u
+#define HUK_SCHEMA       2u /* v2: HukEvent gained a MIDI channel field */
 #define HUK_SHARED_SIZE  (1u * 1024u * 1024u)
 #define HUK_BINS         GLUE_BINS
 #define HUK_FFT_N        GLUE_FFT_N
@@ -71,6 +71,7 @@ typedef struct {
     uint32_t type;
     uint32_t a;
     uint32_t b;
+    uint32_t ch;          /* MIDI channel 0..15 (0 for GUI/computer keys) */
 } HukEvent;
 
 typedef struct {
@@ -123,6 +124,16 @@ int hurukey_shared_pop_event(HurukeyShared *sh, HukEvent *out);
 /* Factory defaults / clamp (shared by DSP, CLI and GUI). */
 void hurukey_params_default(HukParams *p);
 void hurukey_params_clamp(HukParams *p);
+const char *hurukey_param_key(int idx); /* stable KEY names for CLI/preset files */
+
+/* Preset file: KEY=VALUE lines (same names as `hurukey --defaults`).
+ * Default path: $HURUKEY_PRESET else $XDG_CONFIG_HOME/hurukey/preset.txt
+ * (or ~/.config/hurukey/preset.txt). Save is atomic (tmp + rename).
+ * Load merges the keys present in the file over *out; returns the number
+ * applied, or -1 when the file cannot be opened. */
+int hurukey_preset_default_path(char *buf, size_t n);
+int hurukey_params_save_file(const HukParams *p, const char *path);
+int hurukey_params_load_file(const char *path, HukParams *out);
 
 #ifdef __cplusplus
 }

@@ -18,8 +18,9 @@ set -uo pipefail
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pipewire/pipewire.conf.d"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/hurukey"
 CONF="$CONF_DIR/90-hurukey-sink.conf"
-PLUGIN="$HOME/.local/lib/ladspa/hurukey.so"
-BIN="$HOME/.local/bin/hurukey"
+# `make install` rewrites these two lines for a non-default PREFIX.
+PLUGIN="${HURUKEY_PLUGIN:-$HOME/.local/lib/ladspa/hurukey.so}"
+BIN="${HURUKEY_BIN:-$HOME/.local/bin/hurukey}"
 DRYRUN="${HURUKEY_CTL_DRYRUN:-0}"
 mkdir -p "$STATE_DIR"
 

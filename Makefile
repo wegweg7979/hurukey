@@ -3,6 +3,9 @@ GLUEDIR ?= ../huruverb/glue
 CFLAGS  ?= -O2 -g -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L -fno-math-errno
 CFLAGS  += -I$(GLUEDIR) -Isrc
 LDLIBS  ?= -lm
+# Keep in sync with project(VERSION ...) in CMakeLists.txt.
+VERSION ?= 0.1.0
+CFLAGS  += -DHURUKEY_VERSION=\"$(VERSION)\"
 
 PREFIX    ?= $(HOME)/.local
 BINDIR    ?= $(PREFIX)/bin
@@ -41,7 +44,9 @@ install: all
 	install -d $(LADSPADIR) $(BINDIR)
 	install -m 755 hurukey.so $(LADSPADIR)/hurukey.so
 	install -m 755 hurukey    $(BINDIR)/hurukey
-	install -m 755 bin/hurukey-ctl $(BINDIR)/hurukey-ctl
+	sed -e 's|^PLUGIN=.*|PLUGIN="$(LADSPADIR)/hurukey.so"|' -e 's|^BIN=.*|BIN="$(BINDIR)/hurukey"|' bin/hurukey-ctl > $(BINDIR)/.hurukey-ctl.tmp
+	chmod 755 $(BINDIR)/.hurukey-ctl.tmp
+	mv $(BINDIR)/.hurukey-ctl.tmp $(BINDIR)/hurukey-ctl
 
 install-gui: gui
 	install -d $(BINDIR) $(APPDIR) $(ICONDIR)

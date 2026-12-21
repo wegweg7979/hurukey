@@ -74,6 +74,7 @@ private:
     QFileSystemWatcher m_watcher;
     QTimer m_debounce;
     QTimer m_roundingPoll;
+    QProcess *m_roundProc = nullptr;
 
     QString m_name = QStringLiteral("omarchy");
     QString m_accent = QStringLiteral("#7aa2f7");

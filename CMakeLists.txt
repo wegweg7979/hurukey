@@ -16,7 +16,12 @@ if(DEFINED ENV{HURUVERB_GLUE_DIR})
   set(HURUVERB_GLUE_DIR "$ENV{HURUVERB_GLUE_DIR}")
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 Test)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2)
+include(GNUInstallDirs)
+option(HURUKEY_BUILD_TESTS "Build the Qt test suites" ON)
+if(HURUKEY_BUILD_TESTS)
+  find_package(Qt6 REQUIRED COMPONENTS Test)
+endif()
 
 add_library(hurukey_gui_core STATIC
   src/hurukey_dsp.c
@@ -48,6 +53,13 @@ qt_add_qml_module(hurukey-gui
   OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/qml/HuruKey
   QML_FILES ${qml_sources})
 
+install(TARGETS hurukey-gui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES pkgbuild/hurukey-gui.desktop
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES pkgbuild/hurukey-gui.svg
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+
+if(HURUKEY_BUILD_TESTS)
 enable_testing()
 add_executable(hurukey_gui_tests tests/gui_tests.cpp)
 target_link_libraries(hurukey_gui_tests PRIVATE hurukey_gui_core Qt6::Test)
@@ -65,3 +77,4 @@ add_executable(hurukey_midi_tests tests/midi_tests.cpp)
 target_link_libraries(hurukey_midi_tests PRIVATE hurukey_gui_core Qt6::Test)
 add_test(NAME hurukey_midi_tests COMMAND hurukey_midi_tests)
 set_tests_properties(hurukey_midi_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()

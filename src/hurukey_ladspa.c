@@ -127,7 +127,7 @@ static LADSPA_Handle huk_instantiate(const LADSPA_Descriptor *d, unsigned long S
     p->fs = SampleRate ? SampleRate : 48000;
     p->ch = 2;
     huk_dsp_init(&p->dsp, (int)p->fs, 2);
-    if (!p->dsp.inited) { free(p); return NULL; }
+    if (!p->dsp.inited) { huk_dsp_free(&p->dsp); free(p); return NULL; }
     glue_spec_init(&p->spec_in, (int)p->fs, GLUE_FFT_N, HUK_BINS);
     glue_spec_init(&p->spec_out, (int)p->fs, GLUE_FFT_N, HUK_BINS);
     for (int b = 0; b < HUK_BINS; ++b) p->in_bins[b] = p->out_bins[b] = -120.0f;
@@ -164,12 +164,24 @@ static void huk_activate(LADSPA_Handle inst)
 static void huk_run(LADSPA_Handle inst, unsigned long SampleCount)
 {
     Plugin *p = (Plugin *)inst;
+    if (!p) return;
     LADSPA_Data *inL = p->port[0], *inR = p->port[1];
     LADSPA_Data *outL = p->port[2], *outR = p->port[3];
     LADSPA_Data *bypass = p->port[4];
     if (!inL || !inR || !outL || !outR) return;
     const int byp = bypass && *bypass > 0.5f;
     p->bypassed = byp;
+
+    if (byp && p->shared) {
+        /* Bypassed, the glue loop never calls the process adapter, so MIDI
+         * events would otherwise pile up (256 max, the rest dropped —
+         * possibly note-offs) and fire as a stale burst on un-bypass.
+         * Drain and discard them while bypassed. */
+        HukEvent ev;
+        for (int i = 0; i < 256; ++i) {
+            if (!hurukey_shared_pop_event(p->shared, &ev)) break;
+        }
+    }
 
     GlueShared g;
     glue_shared_desc(&g, p->shared, HUK_SHARED_SIZE, HUK_SHARED_MAGIC, HUK_SCHEMA,

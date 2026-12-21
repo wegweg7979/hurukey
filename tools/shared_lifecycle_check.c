@@ -1,6 +1,7 @@
 /* Shared-file lifecycle + event ring checks for hurukey. */
 #include <fcntl.h>
 #include <glob.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,7 +85,7 @@ int main(void)
               && got.v[HUK_P_CEILING] == -3.0f, "params did not round-trip");
 
         for (int i = 0; i < 300; ++i) {
-            HukEvent e = { HUK_EV_NOTE_ON, (uint32_t)(i & 127), 100 };
+            HukEvent e = { HUK_EV_NOTE_ON, (uint32_t)(i & 127), 100, 0 };
             int ok = hurukey_shared_push_event(sh, &e);
             if (i < HUK_EVENT_RING) CHECK(ok == 1, "push %d dropped", i);
             else CHECK(ok == 0, "push %d accepted past the ring (%d)", i, ok);
@@ -98,10 +99,17 @@ int main(void)
         }
         CHECK(popped == HUK_EVENT_RING, "popped %d events, want %d", popped, HUK_EVENT_RING);
         /* ring works again after draining */
-        HukEvent one = { HUK_EV_NOTE_OFF, 42, 0 };
+        HukEvent one = { HUK_EV_NOTE_OFF, 42, 0, 0 };
         CHECK(hurukey_shared_push_event(sh, &one) == 1, "push after drain failed");
         CHECK(hurukey_shared_pop_event(sh, &ev) && ev.type == HUK_EV_NOTE_OFF && ev.a == 42,
               "event after drain wrong");
+        /* a lock wedged by a killed writer is stolen after a long spin */
+        __atomic_store_n(&sh->ev_lock, 1u, __ATOMIC_RELEASE);
+        HukEvent two = { HUK_EV_NOTE_ON, 43, 90, 0 };
+        CHECK(hurukey_shared_push_event(sh, &two) == 1, "push did not recover a wedged lock");
+        CHECK(__atomic_load_n(&sh->ev_lock, __ATOMIC_ACQUIRE) == 0, "lock left held after recovery");
+        CHECK(hurukey_shared_pop_event(sh, &ev) && ev.a == 43 && ev.b == 90,
+              "event after lock recovery wrong");
         hurukey_shared_close(sh);
     }
 
@@ -182,6 +190,50 @@ int main(void)
         CHECK(sh != NULL, "legacy-magic file not recovered");
         CHECK(count_backups(p_legacy) == b0 + 1, "legacy-magic file not reset/backed up");
         if (sh) { CHECK(sh->magic == HUK_SHARED_MAGIC, "legacy reset left wrong magic"); hurukey_shared_close(sh); }
+    }
+
+    /* 7. clamp rejects NaN/Inf; preset save/load round-trips and merges */
+    {
+        HukParams np;
+        hurukey_params_default(&np);
+        np.v[HUK_P_CUTOFF] = NAN;
+        np.v[HUK_P_MASTER] = INFINITY;
+        np.v[HUK_P_LFO_RATE] = -NAN;
+        hurukey_params_clamp(&np);
+        int all_finite = 1;
+        for (int i = 0; i < HUK_PARAM_COUNT; ++i)
+            if (!isfinite(np.v[i])) all_finite = 0;
+        CHECK(all_finite, "clamp left a non-finite parameter");
+        CHECK(np.v[HUK_P_CUTOFF] == 3500.0f, "NaN cutoff clamped to %.3f (want default)",
+              (double)np.v[HUK_P_CUTOFF]);
+
+        char preset[512];
+        snprintf(preset, sizeof(preset), "%s/preset.txt", dir);
+        HukParams in;
+        hurukey_params_default(&in);
+        in.v[HUK_P_CUTOFF] = 4321.0f;
+        in.v[HUK_P_MASTER] = 0.42f;
+        in.v[HUK_P_RESONANCE] = 3.25f;
+        CHECK(hurukey_params_save_file(&in, preset) == 0, "preset save failed");
+        HukParams out;
+        hurukey_params_default(&out);
+        out.v[HUK_P_CUTOFF] = 111.0f;
+        const int n = hurukey_params_load_file(preset, &out);
+        CHECK(n == HUK_PARAM_COUNT, "preset load applied %d keys (want %d)", n, HUK_PARAM_COUNT);
+        CHECK(out.v[HUK_P_CUTOFF] == 4321.0f && out.v[HUK_P_MASTER] == 0.42f &&
+              out.v[HUK_P_RESONANCE] == 3.25f, "preset values did not round-trip");
+
+        const char *partial = "cutoff = 999\nmaster = 0.25\nbogus_key = 3\nresonance = nan\n";
+        CHECK(write_bytes(preset, partial, strlen(partial)) == 0, "write partial preset");
+        hurukey_params_default(&out);
+        out.v[HUK_P_RESONANCE] = 7.5f;
+        const int m = hurukey_params_load_file(preset, &out);
+        CHECK(m == 2, "partial preset applied %d keys (want 2)", m);
+        CHECK(out.v[HUK_P_CUTOFF] == 999.0f && out.v[HUK_P_MASTER] == 0.25f &&
+              out.v[HUK_P_RESONANCE] == 7.5f, "partial preset merge wrong");
+        CHECK(hurukey_params_load_file("/nonexistent-preset-xyz", &out) == -1,
+              "missing preset did not return -1");
+        unlink(preset);
     }
 
     const char *all[] = { p_missing, p_fresh, p_short, p_corrupt, p_ro, p_good, p_legacy };

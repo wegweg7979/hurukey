@@ -27,6 +27,11 @@ MidiInput::MidiInput(QObject *parent) : QObject(parent)
 
 MidiInput::~MidiInput()
 {
+    /* Receivers of eventReady/activity may already be destroyed (e.g. a
+     * test's capture lambda outliving this object in declaration order);
+     * emitting from stop() here would be use-after-free. Explicit stop()
+     * calls from a still-living owner still flush the all-off. */
+    m_destroying = true;
     stop();
 }
 
@@ -42,6 +47,7 @@ bool MidiInput::eventFromSeq(const snd_seq_event &ev, HukEvent *out)
     if (!out) return false;
     switch (ev.type) {
     case SNDRV_SEQ_EVENT_NOTEON:
+        out->ch = ev.data.note.channel & 0x0f;
         if (ev.data.note.velocity == 0) {
             out->type = HUK_EV_NOTE_OFF;
             out->a = ev.data.note.note;
@@ -56,16 +62,15 @@ bool MidiInput::eventFromSeq(const snd_seq_event &ev, HukEvent *out)
         out->type = HUK_EV_NOTE_OFF;
         out->a = ev.data.note.note;
         out->b = 0;
+        out->ch = ev.data.note.channel & 0x0f;
         return true;
     case SNDRV_SEQ_EVENT_CONTROLLER:
+        /* CC120/123 stay HUK_EV_CONTROL: the DSP applies them to this
+         * event's channel only (all-sound-off vs all-notes-off differ). */
         out->type = HUK_EV_CONTROL;
         out->a = ev.data.control.param & 0x7f;
         out->b = (uint32_t)(ev.data.control.value & 0x7f);
-        if (out->a == 123 || out->a == 120) {
-            out->type = HUK_EV_ALL_OFF;
-            out->a = 0;
-            out->b = 0;
-        }
+        out->ch = ev.data.control.channel & 0x0f;
         return true;
     case SNDRV_SEQ_EVENT_PITCHBEND: {
         long v = (long)ev.data.control.value + 8192;
@@ -74,6 +79,7 @@ bool MidiInput::eventFromSeq(const snd_seq_event &ev, HukEvent *out)
         out->type = HUK_EV_PITCH_BEND;
         out->a = (uint32_t)v;
         out->b = 0;
+        out->ch = ev.data.control.channel & 0x0f;
         return true;
     }
     default:
@@ -140,6 +146,16 @@ bool MidiInput::start()
 
 void MidiInput::stop()
 {
+    if (m_fd >= 0 && !m_destroying) {
+        /* Don't leave notes hanging in the synth (they would drone at the
+         * sustain level with nobody able to release them). */
+        if (m_lastOn) {
+            m_lastOn = false;
+            emit activity(m_lastNote, false, 0);
+        }
+        HukEvent allOff = { HUK_EV_ALL_OFF, 0, 0, 0 };
+        emit eventReady(allOff);
+    }
     m_rescan.stop();
     if (m_notifier) {
         m_notifier->setEnabled(false);
@@ -190,7 +206,8 @@ void MidiInput::subscribe(int client, int port)
 void MidiInput::rescan()
 {
     if (m_fd < 0) return;
-    QVector<Sub> present;
+    QVector<Sub> present;    /* source ports we want to be subscribed to */
+    QVector<Sub> presentAll; /* every existing port (subscription pruning) */
     QStringList names;
 
     snd_seq_client_info ci;
@@ -212,6 +229,7 @@ void MidiInput::rescan()
         pi.addr.port = -1;
         while (::ioctl(m_fd, SNDRV_SEQ_IOCTL_QUERY_NEXT_PORT, &pi) == 0) {
             const int p = pi.addr.port;
+            presentAll.append({c, p});
             const unsigned int cap = pi.capability;
             const bool isSource = (cap & SNDRV_SEQ_PORT_CAP_READ) &&
                                   (cap & SNDRV_SEQ_PORT_CAP_SUBS_READ) &&
@@ -231,11 +249,14 @@ void MidiInput::rescan()
         ci.client = c;
     }
 
-    /* forget subscriptions to ports that vanished */
+    /* Forget subscriptions to ports that vanished. Prune against *all*
+     * existing ports, not just active sources: a port that goes inactive
+     * keeps its kernel subscription, and dropping it from m_subs here made
+     * the next rescan try to re-subscribe (EALREADY) and never list it. */
     QVector<Sub> kept;
     for (const Sub &s : m_subs) {
         bool still = false;
-        for (const Sub &p : present)
+        for (const Sub &p : presentAll)
             if (p.client == s.client && p.port == s.port) { still = true; break; }
         if (still) kept.append(s);
     }
@@ -260,9 +281,23 @@ void MidiInput::onReadable()
         snd_seq_event ev;
         std::memset(&ev, 0, sizeof(ev));
         const ssize_t n = ::read(m_fd, &ev, sizeof(ev));
-        if (n <= 0) {
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-            if (n < 0 && errno == EINTR) continue;
+        if (n == 0) {
+            /* EOF (device went away): a level-triggered notifier would spin
+             * on this fd forever, so shut the port down cleanly. */
+            if (m_notifier) m_notifier->setEnabled(false);
+            if (m_lastOn) {
+                m_lastOn = false;
+                emit activity(m_lastNote, false, 0);
+            }
+            HukEvent allOff = { HUK_EV_ALL_OFF, 0, 0, 0 };
+            emit eventReady(allOff);
+            closeSeq();
+            setStatus(QStringLiteral("MIDI: sequencer device went away"));
+            break;
+        }
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == EINTR) continue;
             break;
         }
         if ((size_t)n < sizeof(ev) / 2) break;

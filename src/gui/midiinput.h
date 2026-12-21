@@ -59,6 +59,7 @@ private:
     bool isSubscribed(int client, int port) const;
 
     int m_fd = -1;
+    bool m_destroying = false; /* suppress stop() emissions during teardown */
     int m_client = 0;
     int m_port = 0;
     QSocketNotifier *m_notifier = nullptr;

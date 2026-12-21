@@ -5,6 +5,7 @@
 //   hurukey-gui --status        one line of state
 //   hurukey-gui --no-midi       do not open the ALSA sequencer
 #include <QCoreApplication>
+#include <QEventLoop>
 #include <QGuiApplication>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -65,6 +66,24 @@ QString instanceSocketPath()
     return runtime + QStringLiteral("/hurukey-gui-%1.sock").arg(QString::number(::getuid()));
 }
 
+void connectRaiseHandler(QLocalServer &server, QGuiApplication &app)
+{
+    QObject::connect(&server, &QLocalServer::newConnection, &app, [&server, &app]() {
+        while (QLocalSocket *socket = server.nextPendingConnection()) {
+            QObject::connect(socket, &QLocalSocket::disconnected, socket, &QLocalSocket::deleteLater);
+            QObject::connect(socket, &QLocalSocket::readyRead, socket, [&app, socket]() {
+                socket->readAll();
+                socket->disconnectFromServer();
+                for (QObject *root : app.topLevelWindows()) {
+                    if (auto *w = qobject_cast<QQuickWindow *>(root)) {
+                        w->show(); w->raise(); w->requestActivate();
+                    }
+                }
+            });
+        }
+    });
+}
+
 bool raiseRunningInstance(const QString &path)
 {
     QLocalSocket socket;
@@ -98,6 +117,19 @@ int main(int argc, char *argv[])
     if (options.status) {
         QCoreApplication app(argc, argv);
         SynthModel synth;
+        /* No exec() in this mode: poll once for real meters, start MIDI
+         * synchronously (its normal start is deferred to the event loop),
+         * and spin a bounded nested loop until the async chain query lands
+         * so the printed line reflects actual state instead of defaults. */
+        synth.pollNow();
+        if (synth.midiEnabled()) synth.setMidiEnabled(true);
+        {
+            QEventLoop loop;
+            QObject::connect(&synth, &SynthModel::chainReady, &loop, &QEventLoop::quit);
+            QTimer::singleShot(4000, &loop, &QEventLoop::quit);
+            loop.exec();
+        }
+        synth.pollNow();
         QTextStream out(stdout);
         out << "synth · voices " << synth.voices()
             << " · chain " << (synth.chainOn() ? "on" : "off")
@@ -116,25 +148,14 @@ int main(int argc, char *argv[])
     QLocalServer server;
     if (options.shotPath.isEmpty() && !socketPath.isEmpty()) {
         if (server.listen(socketPath)) {
-            QObject::connect(&server, &QLocalServer::newConnection, &app, [&server, &app]() {
-                while (QLocalSocket *socket = server.nextPendingConnection()) {
-                    QObject::connect(socket, &QLocalSocket::disconnected, socket, &QLocalSocket::deleteLater);
-                    QObject::connect(socket, &QLocalSocket::readyRead, socket, [&app, socket]() {
-                        socket->readAll();
-                        socket->disconnectFromServer();
-                        for (QObject *root : app.topLevelWindows()) {
-                            if (auto *w = qobject_cast<QQuickWindow *>(root)) {
-                                w->show(); w->raise(); w->requestActivate();
-                            }
-                        }
-                    });
-                }
-            });
+            connectRaiseHandler(server, app);
         } else if (raiseRunningInstance(socketPath)) {
             return 0;
         } else {
+            /* Stale socket from a crashed instance: reclaim it and make
+             * sure the raise handler is installed on this path too. */
             QLocalServer::removeServer(socketPath);
-            server.listen(socketPath);
+            if (server.listen(socketPath)) connectRaiseHandler(server, app);
         }
     }
 
