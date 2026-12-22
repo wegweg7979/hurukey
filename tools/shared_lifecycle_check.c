@@ -233,6 +233,24 @@ int main(void)
               out.v[HUK_P_RESONANCE] == 7.5f, "partial preset merge wrong");
         CHECK(hurukey_params_load_file("/nonexistent-preset-xyz", &out) == -1,
               "missing preset did not return -1");
+
+        /* arp params ride along in preset files with their stable keys */
+        hurukey_params_default(&in);
+        const HukArpPreset *berlin = hurukey_arp_preset_find("Berlin School");
+        CHECK(berlin != NULL, "Berlin School arp preset not found");
+        hurukey_params_apply_arp_preset(&in, berlin);
+        CHECK(hurukey_params_save_file(&in, preset) == 0, "arp preset save failed");
+        hurukey_params_default(&out);
+        const int na = hurukey_params_load_file(preset, &out);
+        CHECK(na == HUK_PARAM_COUNT, "arp preset load applied %d keys (want %d)", na, HUK_PARAM_COUNT);
+        CHECK(out.v[HUK_P_ARP_ON] == 1.0f && out.v[HUK_P_ARP_MODE] == (float)HUK_ARP_UPDOWN &&
+              out.v[HUK_P_ARP_BPM] == 128.0f && out.v[HUK_P_ARP_GATE] == 60.0f &&
+              out.v[HUK_P_ARP_OCTAVES] == 2.0f,
+              "arp preset values did not round-trip (on %.0f mode %.0f bpm %.0f gate %.0f oct %.0f)",
+              (double)out.v[HUK_P_ARP_ON], (double)out.v[HUK_P_ARP_MODE],
+              (double)out.v[HUK_P_ARP_BPM], (double)out.v[HUK_P_ARP_GATE],
+              (double)out.v[HUK_P_ARP_OCTAVES]);
+        CHECK(hurukey_params_match_arp_preset(&out) == 2, "loaded arp preset does not match Berlin");
         unlink(preset);
     }
 

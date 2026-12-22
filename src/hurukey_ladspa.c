@@ -82,6 +82,8 @@ static void publish(Plugin *p)
     sh->lim_gain_db = p->block_lim_db;
     sh->voices = huk_dsp_active_voices(&p->dsp);
     sh->lfo_value = (double)p->dsp.lfo_value;
+    sh->arp_note = p->dsp.arp_note;
+    sh->arp_held = p->dsp.arp_held_len;
     if (p->bins_valid) {
         memcpy(sh->in_bins_db, p->in_bins, sizeof(p->in_bins));
         memcpy(sh->out_bins_db, p->out_bins, sizeof(p->out_bins));

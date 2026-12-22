@@ -24,6 +24,7 @@ private slots:
     void octaveAndNoteNames();
     void seqEventConversion();
     void metersPollAndPresetAutosave();
+    void arpPresetApplyAndPoll();
     void chainToggleStandalone();
     void chainToggleRacked();
 
@@ -87,11 +88,11 @@ void GuiTests::paramRoundTrip()
     QCOMPARE(p.v[HUK_P_MASTER], 0.42f);
     hurukey_shared_close(sh);
 
-    // the controls metadata exposes all 23 params in 6 groups
+    // the controls metadata exposes all params in 7 groups
     int n = 0;
     for (const QVariant &g : m.groups()) n += g.toMap().value(QStringLiteral("controls")).toList().size();
     QCOMPARE(n, (int)HUK_PARAM_COUNT);
-    QCOMPARE(m.groups().size(), 6);
+    QCOMPARE(m.groups().size(), 7);
 }
 
 void GuiTests::paramClampAndUnknown()
@@ -212,6 +213,53 @@ void GuiTests::seqEventConversion()
 
     ev.type = SNDRV_SEQ_EVENT_CLOCK; // ignored
     QVERIFY(!MidiInput::eventFromSeq(ev, &out));
+}
+
+void GuiTests::arpPresetApplyAndPoll()
+{
+    SynthModel m;
+    QVERIFY(m.sharedOpen());
+    QVERIFY(m.arpPresets().size() >= 8);
+    QVERIFY(m.arpPresets().contains(QStringLiteral("Berlin School")));
+    QVERIFY(!m.arpOn());
+
+    const int berlin = m.arpPresets().indexOf(QStringLiteral("Berlin School"));
+    m.applyArpPreset(berlin);
+    QVERIFY(m.arpOn());
+    QCOMPARE(m.param(QStringLiteral("arp_on")), 1.0);
+    QCOMPARE(m.param(QStringLiteral("arp_mode")), 2.0); // up-down
+    QCOMPARE(m.param(QStringLiteral("arp_bpm")), 128.0);
+    QCOMPARE(m.param(QStringLiteral("arp_gate")), 60.0);
+    QCOMPARE(m.param(QStringLiteral("arp_octaves")), 2.0);
+    QCOMPARE(m.arpPresetName(), QStringLiteral("Berlin School"));
+    // applying an arp preset leaves the patch alone
+    QCOMPARE(m.param(QStringLiteral("cutoff")), 3500.0);
+    QCOMPARE(m.rawParams().v[HUK_P_ARP_BPM], 128.0f);
+
+    // a tweak makes it custom; clamps apply to the new params too
+    m.setParam(QStringLiteral("arp_gate"), 61.0);
+    QCOMPARE(m.arpPresetName(), QStringLiteral("custom"));
+    m.setParam(QStringLiteral("arp_bpm"), 9999.0);
+    QCOMPARE(m.param(QStringLiteral("arp_bpm")), 280.0);
+    m.setParam(QStringLiteral("arp_octaves"), 99.0);
+    QCOMPARE(m.param(QStringLiteral("arp_octaves")), 4.0);
+    m.setParam(QStringLiteral("arp_on"), 0.0);
+    QVERIFY(!m.arpOn());
+
+    // poll() picks up the published arp meters
+    HurukeyShared *sh = hurukey_shared_open(m.sharedPath().toLocal8Bit().constData(), 0);
+    QVERIFY(sh);
+    unsigned s = __atomic_load_n(&sh->pseq, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&sh->pseq, s + 1, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    sh->arp_note = 64;
+    sh->arp_held = 3;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(&sh->pseq, s + 2, __ATOMIC_RELEASE);
+    m.pollNow();
+    QCOMPARE(m.arpNote(), 64);
+    QCOMPARE(m.arpHeld(), 3);
+    hurukey_shared_close(sh);
 }
 
 void GuiTests::chainToggleStandalone()

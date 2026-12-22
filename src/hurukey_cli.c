@@ -6,6 +6,8 @@
  *                                          (--set merges into current values)
  *   hurukey --save-preset [FILE]           shared params -> preset file
  *   hurukey --load-preset [FILE]           preset file -> shared params
+ *   hurukey --arp-presets                  list the built-in arpeggiator presets
+ *   hurukey --arp-preset NAME              apply an arp preset to the live params
  *   hurukey --note N [--secs S] [--set ..] render one note to stdout (f32le)
  */
 #include <errno.h>
@@ -30,6 +32,8 @@ static void usage(FILE *out)
         "  --live [--set KEY=VALUE ...]                  read/write the shared live params\n"
         "  --save-preset [FILE]                          shared params to preset file\n"
         "  --load-preset [FILE]                          preset file to shared params\n"
+        "  --arp-presets                                 list built-in arpeggiator presets\n"
+        "  --arp-preset NAME                             apply an arp preset live (arp on)\n"
         "  --note N [--secs S] [--set KEY=VALUE ...]     render one note to stdout (f32le)\n"
         "  --version\n");
 }
@@ -147,7 +151,8 @@ int main(int argc, char **argv)
 {
     const char *emit_plugin = NULL, *emit_target = NULL;
     const char *preset_path = NULL;
-    int do_conf = 0, do_defaults = 0, do_live = 0, do_version = 0;
+    const char *arp_preset_name = NULL;
+    int do_conf = 0, do_defaults = 0, do_live = 0, do_version = 0, do_arp_list = 0;
     int do_preset_save = 0, do_preset_load = 0;
     int have_note = 0;
     long note = -1;
@@ -161,7 +166,8 @@ int main(int argc, char **argv)
         const char *a = argv[i];
         const char *v = (i + 1 < argc) ? argv[i + 1] : NULL;
         if ((!strcmp(a, "--plugin") || !strcmp(a, "--target") ||
-             !strcmp(a, "--note") || !strcmp(a, "--secs") || !strcmp(a, "--set")) && !v) {
+             !strcmp(a, "--note") || !strcmp(a, "--secs") || !strcmp(a, "--set") ||
+             !strcmp(a, "--arp-preset")) && !v) {
             fprintf(stderr, "hurukey: %s needs a value\n", a);
             return 2;
         }
@@ -180,6 +186,8 @@ int main(int argc, char **argv)
             do_preset_load = 1;
             if (v && strncmp(v, "--", 2) != 0) preset_path = argv[++i];
         }
+        else if (!strcmp(a, "--arp-presets")) do_arp_list = 1;
+        else if (!strcmp(a, "--arp-preset")) arp_preset_name = argv[++i];
         else if (!strcmp(a, "--note")) {
             if (!parse_long(argv[++i], &note) || note < 0 || note > 127) {
                 fprintf(stderr, "hurukey: --note needs a MIDI note number 0..127\n");
@@ -224,6 +232,47 @@ int main(int argc, char **argv)
         return 0;
     }
     if (do_conf) { emit_conf(stdout, emit_plugin, emit_target); return 0; }
+    if (do_arp_list) {
+        static const char *const modes[HUK_ARP_MODE_COUNT] = {
+            "up", "down", "up-down", "down-up", "random", "played"
+        };
+        static const char *const divs[HUK_ARP_DIV_COUNT] = {
+            "1/4", "1/8", "1/8.", "1/8T", "1/16", "1/16T", "1/32"
+        };
+        for (int i = 0; i < hurukey_arp_preset_count(); ++i) {
+            const HukArpPreset *pr = hurukey_arp_preset_at(i);
+            printf("%s: mode=%s div=%s bpm=%g gate=%g octaves=%d hold=%d\n",
+                   pr->name, modes[pr->mode], divs[pr->div], (double)pr->bpm,
+                   (double)pr->gate, pr->octaves, pr->hold);
+        }
+        return 0;
+    }
+    if (arp_preset_name) {
+        const HukArpPreset *pr = hurukey_arp_preset_find(arp_preset_name);
+        if (!pr) {
+            fprintf(stderr, "hurukey: unknown arp preset '%s' (see --arp-presets)\n",
+                    arp_preset_name);
+            return 2;
+        }
+        char path[512];
+        if (hurukey_shared_default_path(path, sizeof(path)) != 0) {
+            fprintf(stderr, "hurukey: no XDG_RUNTIME_DIR (or HURUKEY_SHARED) for the shared file\n");
+            return 1;
+        }
+        HurukeyShared *sh = hurukey_shared_open(path, 1);
+        if (!sh) { fprintf(stderr, "hurukey: could not open %s\n", path); return 1; }
+        HukParams cur;
+        hurukey_params_default(&cur);
+        if (hurukey_shared_initialised(sh)) {
+            HukParams read;
+            if (hurukey_shared_read_params(sh, &read)) cur = read;
+        }
+        hurukey_params_apply_arp_preset(&cur, pr);
+        hurukey_shared_write_params(sh, &cur);
+        hurukey_shared_close(sh);
+        printf("arp preset: %s\n", pr->name);
+        return 0;
+    }
     if (do_preset_save || do_preset_load) {
         if (do_preset_save && do_preset_load) {
             fprintf(stderr, "hurukey: --save-preset and --load-preset are mutually exclusive\n");

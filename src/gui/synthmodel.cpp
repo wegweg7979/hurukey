@@ -55,11 +55,21 @@ const ParamSpec kSpecs[] = {
     { HUK_P_LFO_CUTOFF, "lfo_cutoff", "cutoff depth", "LFO", "knob", 0, 4, 2, "oct", false, "" },
     { HUK_P_MASTER, "master", "master", "OUTPUT", "knob", 0, 1, 2, "", false, "" },
     { HUK_P_CEILING, "ceiling", "limiter", "OUTPUT", "knob", -12, 0, 1, "dB", false, "" },
+    { HUK_P_ARP_ON, "arp_on", "arpeggiator", "ARPEGGIATOR", "choice", 0, 1, 0, "", false, "off|on" },
+    { HUK_P_ARP_HOLD, "arp_hold", "hold", "ARPEGGIATOR", "choice", 0, 1, 0, "", false, "off|on" },
+    { HUK_P_ARP_MODE, "arp_mode", "mode", "ARPEGGIATOR", "choice", 0, 5, 0, "", false,
+      "up|down|up-down|down-up|random|played" },
+    { HUK_P_ARP_BPM, "arp_bpm", "tempo", "ARPEGGIATOR", "knob", 40, 280, 0, "bpm", false, "" },
+    { HUK_P_ARP_DIV, "arp_div", "division", "ARPEGGIATOR", "choice", 0, 6, 0, "", false,
+      "1/4|1/8|1/8.|1/8T|1/16|1/16T|1/32" },
+    { HUK_P_ARP_GATE, "arp_gate", "gate", "ARPEGGIATOR", "knob", 10, 100, 0, "%", false, "" },
+    { HUK_P_ARP_OCTAVES, "arp_octaves", "octaves", "ARPEGGIATOR", "knob", 1, 4, 0, "", false, "" },
 };
 
 constexpr int kSpecCount = (int)(sizeof(kSpecs) / sizeof(kSpecs[0]));
 const char *const kGroupOrder[] = { "OSCILLATORS", "FILTER", "AMP ENVELOPE",
-                                    "FILTER ENVELOPE", "LFO", "OUTPUT" };
+                                    "FILTER ENVELOPE", "LFO", "ARPEGGIATOR",
+                                    "OUTPUT" };
 
 }  // namespace
 
@@ -125,6 +135,9 @@ SynthModel::SynthModel(QObject *parent) : QObject(parent)
     m_presetSave.setInterval(600);
     connect(&m_presetSave, &QTimer::timeout, this, &SynthModel::savePreset);
 
+    for (int i = 0; i < hurukey_arp_preset_count(); ++i)
+        m_arpPresetNames.append(QString::fromLatin1(hurukey_arp_preset_at(i)->name));
+
     /* Build the per-parameter control objects once, with their initial
      * values from m_p (shared file / preset). QML binds to each control's
      * value property, so edits notify just that control and the panel
@@ -157,6 +170,8 @@ SynthModel::SynthModel(QObject *parent) : QObject(parent)
             m_groupsCache.append(g);
         }
     }
+
+    refreshArpPresetName();
 
     m_midi = new MidiInput(this);
     connect(m_midi, &MidiInput::eventReady, this, [this](const HukEvent &ev) { pushEvent(ev); });
@@ -236,6 +251,30 @@ void SynthModel::savePreset()
     hurukey_params_save_file(&m_p, m_presetPath.toLocal8Bit().constData());
 }
 
+void SynthModel::refreshArpPresetName()
+{
+    const int idx = hurukey_params_match_arp_preset(&m_p);
+    const QString name = idx >= 0 ? m_arpPresetNames.value(idx)
+                                  : QStringLiteral("custom");
+    if (name == m_arpPresetName) return;
+    m_arpPresetName = name;
+    emit arpPresetChanged();
+}
+
+void SynthModel::applyArpPreset(int idx)
+{
+    const HukArpPreset *preset = hurukey_arp_preset_at(idx);
+    if (!preset) return;
+    hurukey_params_apply_arp_preset(&m_p, preset);
+    for (ParamControl *ctrl : m_controls)
+        ctrl->setValue((double)m_p.v[ctrl->index()]);
+    writeShared();
+    m_presetSave.start();
+    refreshArpPresetName();
+    emit arpStateChanged();
+    setStatus(QStringLiteral("arp preset: %1").arg(QString::fromLatin1(preset->name)));
+}
+
 void SynthModel::setParam(const QString &key, double value)
 {
     if (!std::isfinite(value)) return;
@@ -248,6 +287,8 @@ void SynthModel::setParam(const QString &key, double value)
     ctrl->setValue((double)m_p.v[idx]);
     writeShared();
     m_presetSave.start(); /* debounced preset autosave */
+    refreshArpPresetName();
+    emit arpStateChanged();
 }
 
 double SynthModel::param(const QString &key) const
@@ -264,6 +305,8 @@ void SynthModel::resetParams()
         ctrl->setValue((double)m_p.v[ctrl->index()]);
     writeShared();
     m_presetSave.start();
+    refreshArpPresetName();
+    emit arpStateChanged();
 }
 
 bool SynthModel::pushEvent(const HukEvent &e)
@@ -335,6 +378,8 @@ void SynthModel::poll()
     const double limDb = m_sh->lim_gain_db;
     const int voices = m_sh->voices;
     const double lfo = m_sh->lfo_value;
+    const int arpNote = m_sh->arp_note;
+    const int arpHeld = m_sh->arp_held;
     float inBins[HUK_BINS], outBins[HUK_BINS];
     std::memcpy(inBins, m_sh->in_bins_db, sizeof(inBins));
     std::memcpy(outBins, m_sh->out_bins_db, sizeof(outBins));
@@ -350,6 +395,8 @@ void SynthModel::poll()
     if (std::fabs(limDb - m_limiterDb) > 0.02) { m_limiterDb = limDb; changed = true; }
     if (voices != m_voices) { m_voices = voices; changed = true; }
     if (std::fabs(lfo - m_lfo) > 0.005) { m_lfo = lfo; changed = true; }
+    if (arpNote != m_arpNote) { m_arpNote = arpNote; changed = true; }
+    if (arpHeld != m_arpHeld) { m_arpHeld = arpHeld; changed = true; }
     bool specChanged = false;
     for (int b = 0; b < HUK_BINS; ++b) {
         if (std::fabs((double)inBins[b] - m_inSpec.at(b).toDouble()) > 0.5 ||

@@ -4,7 +4,7 @@ CFLAGS  ?= -O2 -g -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L -fno-math-err
 CFLAGS  += -I$(GLUEDIR) -Isrc
 LDLIBS  ?= -lm
 # Keep in sync with project(VERSION ...) in CMakeLists.txt.
-VERSION ?= 0.1.0
+VERSION ?= 0.2.0
 CFLAGS  += -DHURUKEY_VERSION=\"$(VERSION)\"
 
 PREFIX    ?= $(HOME)/.local

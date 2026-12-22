@@ -84,6 +84,11 @@ class SynthModel : public QObject
     Q_PROPERTY(QVariantList inSpectrum READ inSpectrum NOTIFY meterChanged)
     Q_PROPERTY(QVariantList outSpectrum READ outSpectrum NOTIFY meterChanged)
     Q_PROPERTY(int octave READ octave WRITE setOctave NOTIFY octaveChanged)
+    Q_PROPERTY(QStringList arpPresets READ arpPresets CONSTANT)
+    Q_PROPERTY(QString arpPresetName READ arpPresetName NOTIFY arpPresetChanged)
+    Q_PROPERTY(int arpNote READ arpNote NOTIFY meterChanged)
+    Q_PROPERTY(int arpHeld READ arpHeld NOTIFY meterChanged)
+    Q_PROPERTY(bool arpOn READ arpOn NOTIFY arpStateChanged)
     // Tests / headless callers can turn off the ALSA listener.
     Q_PROPERTY(bool midiEnabled READ midiEnabled WRITE setMidiEnabled NOTIFY midiChanged)
 
@@ -116,6 +121,11 @@ public:
     void savePreset();
     int octave() const { return m_octave; }
     void setOctave(int o);
+    QStringList arpPresets() const { return m_arpPresetNames; }
+    QString arpPresetName() const { return m_arpPresetName; }
+    int arpNote() const { return m_arpNote; }
+    int arpHeld() const { return m_arpHeld; }
+    bool arpOn() const { return m_p.v[HUK_P_ARP_ON] > 0.5f; }
     bool midiEnabled() const { return m_midiEnabled; }
     void setMidiEnabled(bool on);
 
@@ -128,6 +138,9 @@ public:
     Q_INVOKABLE void toggleChain();
     Q_INVOKABLE void refreshChain();
     Q_INVOKABLE QString noteName(int note) const;
+    /* Apply a built-in arpeggiator preset by index (arpPresets order);
+     * switches the arp on and leaves the patch parameters untouched. */
+    Q_INVOKABLE void applyArpPreset(int idx);
 
     // Used by MidiInput and tests.
     bool pushEvent(const HukEvent &e);
@@ -141,6 +154,8 @@ signals:
     void midiChanged();
     void statusChanged();
     void octaveChanged();
+    void arpPresetChanged();
+    void arpStateChanged();
     void noteActivity(int note, bool on);
 
 private slots:
@@ -148,6 +163,7 @@ private slots:
 
 private:
     void writeShared();
+    void refreshArpPresetName();
     void connectMidi();
     void startChainQuery(const QString &prog, const QStringList &args);
 
@@ -178,4 +194,8 @@ private:
 
     QString m_status;
     int m_octave = 4;
+    QStringList m_arpPresetNames;
+    QString m_arpPresetName;
+    int m_arpNote = -1;
+    int m_arpHeld = 0;
 };

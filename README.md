@@ -11,14 +11,14 @@ suite and referenced in place, not vendored.
 
 ```
 src/hurukey_dsp.*      synth core: 8 voices, 2 oscs, SVF filter, 2 ADSRs, LFO, look-ahead limiter
-src/hurukey_shared.*   shared state file: 23 params (seqlock), MPSC event ring, meters/spectrum
+src/hurukey_shared.*   shared state file: 30 params (seqlock), MPSC event ring, meters/spectrum
 src/hurukey_ladspa.c   LADSPA wrapper, label hurukey_synth (2 in / 2 out + Bypass)
 src/hurukey_cli.c      hurukey (--emit-conf, --defaults, --live, --note, --save/--load-preset)
 src/gui/               hurukey-gui: SynthModel, MidiInput, Main.qml, Knob.qml, Theme
 bin/hurukey-ctl        standalone sink chain on/off (same pattern as the other plugins)
 bin/ctl-check          hurukey-ctl dry-run checks
 bin/chain-check        emitted config in a private PipeWire daemon (real host check)
-tools/synth_harness.c  DSP checks: pitch, waveforms, envelopes, filter, LFO, limiter, voices
+tools/synth_harness.c  DSP checks: pitch, waveforms, envelopes, filter, LFO, limiter, voices, arpeggiator
 tools/shared_lifecycle_check.c   shared-file states + event ring order/overflow
 tools/host_check.c     dlopen host: bypass bit-exact, look-ahead passthrough, live params, ring
 tests/                 Qt tests: model, QML wiring (clicks/keys), real ALSA sequencer round trip
@@ -41,6 +41,20 @@ tests/                 Qt tests: model, QML wiring (clicks/keys), real ALSA sequ
   passthrough.
 * Live params smooth over ~10 ms (master, cutoff, bend, sustain levels, CC7);
   everything else applies immediately.
+* Arpeggiator (in the DSP core, so external MIDI and computer keys both
+  arpeggiate): hold notes and they step one at a time — up / down / up-down /
+  down-up / random (never repeats a pitch twice in a row) / as-played order,
+  1–4 octave range, tempo 40–280 BPM with divisions 1/4–1/32 (incl. dotted
+  and triplet), gate 10–100% of each step. The first note plays immediately,
+  notes added mid-pattern join at the next step, and each step takes its
+  velocity from the key that contributed it. With hold on, releasing the
+  keys latched-freezes the chord as first released and the pattern keeps
+  playing until a fresh note starts a new pattern (CC120 always stops it).
+  Turning the arp on over a held chord adopts it; turning it off restores
+  the held chord as plain voices. The sounding step lights up on the GUI
+  keyboard. Built-in arp presets (Classic Up, Octave Excursion, Berlin
+  School, Downhill, Random Walk, As Played, Wide Sweep, Latched Pad) set
+  only the arp parameters — the patch is never touched.
 
 ## MIDI
 
@@ -63,6 +77,8 @@ CLI (preset files are the `--defaults` KEY=VALUE format):
 ```
 hurukey --save-preset [FILE]
 hurukey --load-preset [FILE]   # merges the file's keys into the live params
+hurukey --arp-presets          # list the built-in arpeggiator presets
+hurukey --arp-preset NAME      # apply one live (case-insensitive, arp on)
 ```
 
 Double-clicking a knob resets it to its factory default; shift-drag is fine.
@@ -92,6 +108,7 @@ hurukey --defaults                                    factory parameters
 hurukey --live [--set KEY=VALUE ...]                  read/write the shared params
                                                    (--set merges into current values)
 hurukey --save-preset [FILE] / --load-preset [FILE]   preset file <-> shared params
+hurukey --arp-presets / --arp-preset NAME             built-in arpeggiator presets
 hurukey --note 60 --secs 1                            render one note (f32le stereo)
 ```
 

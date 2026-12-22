@@ -2,7 +2,7 @@
  *
  * Same pattern as the rest of the suite: one mmap'd file in
  * $XDG_RUNTIME_DIR/hurukey-<uid>.shared (or $HURUKEY_SHARED):
- *   - parameters (23 floats, seqlock seq) written by the GUI or a CLI;
+ *   - parameters (30 floats, seqlock seq) written by the GUI or a CLI;
  *   - a small MPSC event ring for MIDI note/control events: the GUI keyboard,
  *     the ALSA-sequencer MIDI listener and tests all push into it; the plugin
  *     pops every audio block;
@@ -18,7 +18,7 @@
 #include "glue_spectrum.h"
 
 #define HUK_SHARED_MAGIC 0x484B5931u /* "HKY1" */
-#define HUK_SCHEMA       2u /* v2: HukEvent gained a MIDI channel field */
+#define HUK_SCHEMA       3u /* v3: arpeggiator params + published arp meters */
 #define HUK_SHARED_SIZE  (1u * 1024u * 1024u)
 #define HUK_BINS         GLUE_BINS
 #define HUK_FFT_N        GLUE_FFT_N
@@ -49,7 +49,37 @@ enum {
     HUK_P_LFO_CUTOFF,      /* octaves, 0..4 */
     HUK_P_MASTER,          /* 0..1 */
     HUK_P_CEILING,         /* limiter ceiling, dBFS, -12..0 */
+    HUK_P_ARP_ON,          /* 0 off, 1 on */
+    HUK_P_ARP_HOLD,        /* 0 off, 1 latched: keep the last pattern after release */
+    HUK_P_ARP_MODE,        /* 0 up, 1 down, 2 up-down, 3 down-up, 4 random, 5 played */
+    HUK_P_ARP_BPM,         /* 40..280 */
+    HUK_P_ARP_DIV,         /* 0 1/4, 1 1/8, 2 1/8., 3 1/8T, 4 1/16, 5 1/16T, 6 1/32 */
+    HUK_P_ARP_GATE,        /* % of the step a note sounds, 10..100 */
+    HUK_P_ARP_OCTAVES,     /* 1..4 octave range of the pattern */
     HUK_PARAM_COUNT
+};
+
+/* Arpeggiator modes (HUK_P_ARP_MODE values). */
+enum {
+    HUK_ARP_UP = 0,
+    HUK_ARP_DOWN,
+    HUK_ARP_UPDOWN,
+    HUK_ARP_DOWNUP,
+    HUK_ARP_RANDOM,
+    HUK_ARP_PLAYED,
+    HUK_ARP_MODE_COUNT
+};
+
+/* Arpeggiator divisions (HUK_P_ARP_DIV values), in beats per step. */
+enum {
+    HUK_ARP_DIV_4 = 0,
+    HUK_ARP_DIV_8,
+    HUK_ARP_DIV_8D,
+    HUK_ARP_DIV_8T,
+    HUK_ARP_DIV_16,
+    HUK_ARP_DIV_16T,
+    HUK_ARP_DIV_32,
+    HUK_ARP_DIV_COUNT
 };
 
 typedef struct {
@@ -92,6 +122,8 @@ typedef struct {
     float lim_gain_db;          /* worst limiter reduction in the last block, <= 0 */
     int voices;                 /* active voices */
     double lfo_value;           /* current LFO output, -1..1 */
+    int arp_note;               /* arpeggiator pitch sounding right now, -1 when idle */
+    int arp_held;               /* notes currently held by the arpeggiator */
     float in_bins_db[HUK_BINS];
     float out_bins_db[HUK_BINS];
 
@@ -125,6 +157,27 @@ int hurukey_shared_pop_event(HurukeyShared *sh, HukEvent *out);
 void hurukey_params_default(HukParams *p);
 void hurukey_params_clamp(HukParams *p);
 const char *hurukey_param_key(int idx); /* stable KEY names for CLI/preset files */
+
+/* Built-in arpeggiator presets: named combinations of the arp parameters
+ * only (mode/division/tempo/gate/octaves/hold, arp switched on). Applying
+ * one never touches the oscillator/filter/envelope patch. */
+typedef struct {
+    const char *name;
+    int mode;       /* HUK_ARP_* */
+    int div;        /* HUK_ARP_DIV_* */
+    int octaves;    /* 1..4 */
+    int hold;       /* 0/1 latched */
+    float bpm;      /* 40..280 */
+    float gate;     /* % of step, 10..100 */
+} HukArpPreset;
+
+int hurukey_arp_preset_count(void);
+const HukArpPreset *hurukey_arp_preset_at(int idx);
+const HukArpPreset *hurukey_arp_preset_find(const char *name); /* case-insensitive */
+void hurukey_params_apply_arp_preset(HukParams *p, const HukArpPreset *preset);
+/* Index of the built-in preset whose arp fields (incl. arp_on) exactly match
+ * *p, or -1 when the arp settings are custom. */
+int hurukey_params_match_arp_preset(const HukParams *p);
 
 /* Preset file: KEY=VALUE lines (same names as `hurukey --defaults`).
  * Default path: $HURUKEY_PRESET else $XDG_CONFIG_HOME/hurukey/preset.txt

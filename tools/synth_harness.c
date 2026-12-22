@@ -110,6 +110,29 @@ static void note_off(HukState *st, int note)
     huk_dsp_event(st, &e);
 }
 
+/* Arp test patch: 120 BPM, 1/16 steps (6000 samples at 48 kHz), gate 100%. */
+static void arp_params(HukParams *p, int mode, int octaves, int hold, int gate)
+{
+    base_params(p);
+    p->v[HUK_P_ARP_ON] = 1.0f;
+    p->v[HUK_P_ARP_MODE] = (float)mode;
+    p->v[HUK_P_ARP_BPM] = 120.0f;
+    p->v[HUK_P_ARP_DIV] = (float)HUK_ARP_DIV_16;
+    p->v[HUK_P_ARP_GATE] = (float)gate;
+    p->v[HUK_P_ARP_OCTAVES] = (float)octaves;
+    p->v[HUK_P_ARP_HOLD] = (float)hold;
+}
+
+/* Render n steps, collecting the triggered pitch after each step boundary. */
+static void collect_steps(HukState *st, int fs, int step_frames, int n, int *out)
+{
+    for (int i = 0; i < n; ++i) {
+        Rec r = render(st, step_frames, fs);
+        rec_free(&r);
+        out[i] = st->arp_trig_note;
+    }
+}
+
 int main(void)
 {
     const int fs = 48000;
@@ -607,6 +630,253 @@ int main(void)
         rec_free(&r7z);
         rec_free(&r7f);
         huk_dsp_free(&st7);
+    }
+
+    /* 15. arpeggiator: modes, octaves, gate, hold/latch, on/off transitions */
+    {
+        const int step = fs / 8; /* 120 BPM 1/16 = 0.125 s = 6000 samples */
+
+        /* up: sorted ascending, first note plays immediately; the audio
+         * pitch of the first step really is C4 */
+        {
+            HukState st;
+            HukParams p;
+            arp_params(&p, HUK_ARP_UP, 1, 0, 100);
+            huk_dsp_init(&st, fs, 2);
+            huk_dsp_set_params(&st, &p);
+            note_on(&st, 67, 100);
+            CHECK(st.arp_trig_note == 67 && st.arp_note == 67,
+                  "arp first note did not play immediately (trig %d)", st.arp_trig_note);
+            note_on(&st, 60, 100);
+            note_on(&st, 64, 100);
+            Rec r = render(&st, step, fs);
+            /* before the first step boundary only the single first note
+             * (67) is sounding */
+            const double f0 = zc_freq(r.l, step / 6, step / 2, fs);
+            CHECK(fabs(f0 - 392.0) < 12.0, "arp up first step %.1f Hz (want G4 392 from single held note)", f0);
+            rec_free(&r);
+            int seq[4];
+            collect_steps(&st, fs, step, 4, seq);
+            /* pattern sorted: 60,64,67 repeating; the render above already
+             * consumed the first boundary, so collection starts at 67 */
+            CHECK(seq[0] == 67 && seq[1] == 60 && seq[2] == 64 && seq[3] == 67,
+                  "arp up sequence %d %d %d %d (want 67 60 64 67 rotation)", seq[0], seq[1], seq[2], seq[3]);
+            printf("ok  arp up: sequence %d %d %d %d, freq %.1f Hz\n", seq[0], seq[1], seq[2], seq[3], f0);
+            huk_dsp_free(&st);
+        }
+
+        /* down and up-down */
+        {
+            HukState st;
+            HukParams p;
+            arp_params(&p, HUK_ARP_DOWN, 1, 0, 100);
+            huk_dsp_init(&st, fs, 2);
+            huk_dsp_set_params(&st, &p);
+            note_on(&st, 60, 100); note_on(&st, 64, 100); note_on(&st, 67, 100);
+            int seq[8];
+            collect_steps(&st, fs, step, 4, seq);
+            CHECK(seq[0] == 64 && seq[1] == 60 && seq[2] == 67 && seq[3] == 64,
+                  "arp down sequence %d %d %d %d (want 64 60 67 64)", seq[0], seq[1], seq[2], seq[3]);
+            printf("ok  arp down: sequence %d %d %d %d\n", seq[0], seq[1], seq[2], seq[3]);
+            huk_dsp_free(&st);
+
+            HukState st2;
+            arp_params(&p, HUK_ARP_UPDOWN, 1, 0, 100);
+            huk_dsp_init(&st2, fs, 2);
+            huk_dsp_set_params(&st2, &p);
+            note_on(&st2, 60, 100); note_on(&st2, 64, 100); note_on(&st2, 67, 100);
+            collect_steps(&st2, fs, step, 5, seq);
+            CHECK(seq[0] == 64 && seq[1] == 67 && seq[2] == 64 && seq[3] == 60 && seq[4] == 64,
+                  "arp up-down sequence %d %d %d %d %d (want 64 67 64 60 64, endpoints once)",
+                  seq[0], seq[1], seq[2], seq[3], seq[4]);
+            printf("ok  arp up-down: sequence %d %d %d %d %d\n", seq[0], seq[1], seq[2], seq[3], seq[4]);
+            huk_dsp_free(&st2);
+        }
+
+        /* octaves expand the pattern; played keeps insertion order */
+        {
+            HukState st;
+            HukParams p;
+            arp_params(&p, HUK_ARP_UP, 2, 0, 100);
+            huk_dsp_init(&st, fs, 2);
+            huk_dsp_set_params(&st, &p);
+            note_on(&st, 60, 100); note_on(&st, 64, 100);
+            int seq[4];
+            collect_steps(&st, fs, step, 4, seq);
+            CHECK(seq[0] == 64 && seq[1] == 72 && seq[2] == 76 && seq[3] == 60,
+                  "arp 2-octave up sequence %d %d %d %d (want 64 72 76 60)", seq[0], seq[1], seq[2], seq[3]);
+            printf("ok  arp octaves: 2-octave up %d %d %d %d\n", seq[0], seq[1], seq[2], seq[3]);
+            huk_dsp_free(&st);
+
+            HukState st2;
+            arp_params(&p, HUK_ARP_PLAYED, 1, 0, 100);
+            huk_dsp_init(&st2, fs, 2);
+            huk_dsp_set_params(&st2, &p);
+            note_on(&st2, 67, 100); note_on(&st2, 60, 100); note_on(&st2, 64, 100);
+            collect_steps(&st2, fs, step, 3, seq);
+            CHECK(seq[0] == 60 && seq[1] == 64 && seq[2] == 67,
+                  "arp played sequence %d %d %d (want 60 64 67 in press order)", seq[0], seq[1], seq[2]);
+            printf("ok  arp played: press order kept (%d %d %d)\n", seq[0], seq[1], seq[2]);
+            huk_dsp_free(&st2);
+        }
+
+        /* random: only held pitches, never the same pitch twice in a row */
+        {
+            HukState st;
+            HukParams p;
+            arp_params(&p, HUK_ARP_RANDOM, 1, 0, 100);
+            huk_dsp_init(&st, fs, 2);
+            huk_dsp_set_params(&st, &p);
+            note_on(&st, 60, 100); note_on(&st, 64, 100); note_on(&st, 67, 100);
+            int seq[24];
+            collect_steps(&st, fs, step, 24, seq);
+            int ok = 1;
+            for (int i = 0; i < 24; ++i) {
+                if (seq[i] != 60 && seq[i] != 64 && seq[i] != 67) ok = 0;
+                if (i > 0 && seq[i] == seq[i - 1]) ok = 0;
+            }
+            CHECK(ok, "arp random left the held set or repeated a pitch");
+            printf("ok  arp random: 24 steps stay in set, no repeats\n");
+            huk_dsp_free(&st);
+        }
+
+        /* gate closes mid-step; releasing all keys (hold off) stops */
+        {
+            HukState st;
+            HukParams p;
+            arp_params(&p, HUK_ARP_UP, 1, 0, 50);
+            huk_dsp_init(&st, fs, 2);
+            huk_dsp_set_params(&st, &p);
+            note_on(&st, 60, 100); note_on(&st, 64, 100);
+            Rec r1 = render(&st, step / 2 - 500, fs);
+            rec_free(&r1);
+            CHECK(st.arp_sounding == 1 && st.arp_note == 60,
+                  "arp gate closed early (sounding %d note %d)", st.arp_sounding, st.arp_note);
+            Rec r2 = render(&st, 2000, fs); /* crosses the 50% gate point */
+            rec_free(&r2);
+            CHECK(st.arp_sounding == 0 && st.arp_note == -1,
+                  "arp gate did not close at 50%% (sounding %d note %d)", st.arp_sounding, st.arp_note);
+            printf("ok  arp gate: 50%% closes mid-step\n");
+            note_off(&st, 60); note_off(&st, 64);
+            CHECK(st.arp_running == 0 && st.arp_held_len == 0,
+                  "arp kept running after all keys released (running %d held %d)",
+                  st.arp_running, st.arp_held_len);
+            Rec r3 = render(&st, fs / 2, fs);
+            rec_free(&r3);
+            CHECK(huk_dsp_active_voices(&st) == 0, "arp stop left voices (%d)", huk_dsp_active_voices(&st));
+            printf("ok  arp stop: releasing keys stops and frees voices\n");
+            huk_dsp_free(&st);
+        }
+
+        /* hold/latch: pattern survives release with the released chord;
+         * a fresh note afterwards starts a new pattern */
+        {
+            HukState st;
+            HukParams p;
+            arp_params(&p, HUK_ARP_UP, 1, 1, 100);
+            huk_dsp_init(&st, fs, 2);
+            huk_dsp_set_params(&st, &p);
+            note_on(&st, 60, 100); note_on(&st, 64, 100); note_on(&st, 67, 100);
+            note_off(&st, 67); note_off(&st, 60); note_off(&st, 64);
+            CHECK(st.arp_running == 1 && st.arp_latched == 1 && st.arp_held_len == 0,
+                  "arp latch did not freeze (running %d latched %d held %d)",
+                  st.arp_running, st.arp_latched, st.arp_held_len);
+            int seq[3];
+            collect_steps(&st, fs, step, 3, seq);
+            int in_set = 1, seen60 = 0, seen67 = 0;
+            for (int i = 0; i < 3; ++i) {
+                if (seq[i] != 60 && seq[i] != 64 && seq[i] != 67) in_set = 0;
+                if (seq[i] == 60) seen60 = 1;
+                if (seq[i] == 67) seen67 = 1;
+            }
+            CHECK(in_set && seen60 && seen67,
+                  "latched pattern lost the released chord (%d %d %d)", seq[0], seq[1], seq[2]);
+            printf("ok  arp latch: frozen chord keeps stepping (%d %d %d)\n", seq[0], seq[1], seq[2]);
+            note_on(&st, 69, 100);
+            CHECK(st.arp_held_len == 1 && st.arp_trig_note == 69 && st.arp_latched == 0,
+                  "fresh note after latch did not restart pattern (held %d trig %d latched %d)",
+                  st.arp_held_len, st.arp_trig_note, st.arp_latched);
+            printf("ok  arp latch: fresh note starts a new pattern\n");
+            huk_dsp_free(&st);
+        }
+
+        /* enable over a held chord seeds the set; disable restores the chord */
+        {
+            HukState st;
+            HukParams p;
+            arp_params(&p, HUK_ARP_UP, 1, 0, 100);
+            p.v[HUK_P_ARP_ON] = 0.0f;
+            huk_dsp_init(&st, fs, 2);
+            huk_dsp_set_params(&st, &p);
+            note_on(&st, 60, 100); note_on(&st, 64, 100);
+            Rec r = render(&st, 2048, fs);
+            rec_free(&r);
+            CHECK(huk_dsp_active_voices(&st) == 2, "chord before arp enable: %d voices", huk_dsp_active_voices(&st));
+            p.v[HUK_P_ARP_ON] = 1.0f;
+            huk_dsp_set_params(&st, &p);
+            CHECK(st.arp_held_len == 2 && st.arp_running == 1 && st.arp_note == 60,
+                  "arp enable did not seed from voices (held %d running %d note %d)",
+                  st.arp_held_len, st.arp_running, st.arp_note);
+            printf("ok  arp enable: seeds held set from sounding chord\n");
+            p.v[HUK_P_ARP_ON] = 0.0f;
+            huk_dsp_set_params(&st, &p);
+            int have60 = 0, have64 = 0;
+            for (int i = 0; i < HUK_MAX_VOICES; ++i) {
+                if (!st.voice[i].active || st.voice[i].stage_amp == 4) continue;
+                if (st.voice[i].note == 60) have60 = 1;
+                if (st.voice[i].note == 64) have64 = 1;
+            }
+            CHECK(have60 && have64 && st.arp_held_len == 0,
+                  "arp disable did not restore chord (60:%d 64:%d held %d)",
+                  have60, have64, st.arp_held_len);
+            printf("ok  arp disable: held chord restored as voices\n");
+            huk_dsp_free(&st);
+        }
+
+        /* CC120 panic clears held notes; velocity-0 note-on is a note-off */
+        {
+            HukState st;
+            HukParams p;
+            arp_params(&p, HUK_ARP_UP, 1, 1, 100);
+            huk_dsp_init(&st, fs, 2);
+            huk_dsp_set_params(&st, &p);
+            note_on(&st, 60, 100); note_on(&st, 64, 100);
+            HukEvent run0 = { HUK_EV_NOTE_ON, 64, 0, 0 };
+            huk_dsp_event(&st, &run0);
+            CHECK(st.arp_held_len == 1, "vel-0 note-on did not release held note (held %d)", st.arp_held_len);
+            HukEvent cc120 = { HUK_EV_CONTROL, 120, 0, 0 };
+            huk_dsp_event(&st, &cc120);
+            CHECK(st.arp_held_len == 0 && st.arp_running == 0,
+                  "CC120 did not clear the arp (held %d running %d)", st.arp_held_len, st.arp_running);
+            Rec r = render(&st, 2048, fs);
+            rec_free(&r);
+            CHECK(huk_dsp_active_voices(&st) == 0, "CC120 left arp voices (%d)", huk_dsp_active_voices(&st));
+            printf("ok  arp: CC120 clears held, vel-0 acts as note-off\n");
+            huk_dsp_free(&st);
+        }
+
+        /* built-in arp presets: count, find, apply, match */
+        {
+            CHECK(hurukey_arp_preset_count() >= 8, "arp preset count %d (want >= 8)", hurukey_arp_preset_count());
+            const HukArpPreset *berlin = hurukey_arp_preset_find("berlin school");
+            CHECK(berlin != NULL && berlin->mode == HUK_ARP_UPDOWN,
+                  "arp preset find (case-insensitive) failed");
+            HukParams p;
+            hurukey_params_default(&p);
+            const float cutoff_before = p.v[HUK_P_CUTOFF];
+            hurukey_params_apply_arp_preset(&p, berlin);
+            CHECK(p.v[HUK_P_ARP_ON] == 1.0f && p.v[HUK_P_ARP_MODE] == (float)HUK_ARP_UPDOWN &&
+                  p.v[HUK_P_ARP_BPM] == 128.0f && p.v[HUK_P_ARP_GATE] == 60.0f &&
+                  p.v[HUK_P_CUTOFF] == cutoff_before,
+                  "arp preset apply wrong (on %.0f mode %.0f bpm %.0f gate %.0f)",
+                  (double)p.v[HUK_P_ARP_ON], (double)p.v[HUK_P_ARP_MODE],
+                  (double)p.v[HUK_P_ARP_BPM], (double)p.v[HUK_P_ARP_GATE]);
+            CHECK(hurukey_params_match_arp_preset(&p) == 2,
+                  "arp preset match %d (want Berlin index 2)", hurukey_params_match_arp_preset(&p));
+            p.v[HUK_P_ARP_GATE] = 61.0f;
+            CHECK(hurukey_params_match_arp_preset(&p) == -1, "tweaked preset still matched");
+            printf("ok  arp presets: %d built in, apply+match verified\n", hurukey_arp_preset_count());
+        }
     }
 
     if (failures) {

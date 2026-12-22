@@ -174,6 +174,53 @@ int main(int argc, char **argv)
     }
     CHECK(sh->voices == 0, "voice not freed after all-off (%d)", sh->voices);
 
+    /* 5. arpeggiator through the live shared params: a held chord steps
+     * through its pitches, published as arp_note/arp_held */
+    prm.v[HUK_P_MASTER] = 0.5f;
+    prm.v[HUK_P_ARP_ON] = 1.0f;
+    prm.v[HUK_P_ARP_MODE] = (float)HUK_ARP_UP;
+    prm.v[HUK_P_ARP_BPM] = 120.0f;
+    prm.v[HUK_P_ARP_DIV] = (float)HUK_ARP_DIV_16;
+    prm.v[HUK_P_ARP_GATE] = 100.0f;
+    prm.v[HUK_P_ARP_OCTAVES] = 1.0f;
+    prm.v[HUK_P_ARP_HOLD] = 0.0f;
+    hurukey_shared_write_params(sh, &prm);
+    const int chord[3] = { 60, 64, 67 };
+    for (int i = 0; i < 3; ++i) {
+        HukEvent on2 = { HUK_EV_NOTE_ON, (uint32_t)chord[i], 110, 0 };
+        CHECK(hurukey_shared_push_event(sh, &on2) == 1, "push arp chord note %d failed", chord[i]);
+    }
+    int seen_notes[128];
+    int n_seen = 0, max_held = 0;
+    for (int blk = 0; blk < 90; ++blk) {
+        memset(inL, 0, sizeof(inL));
+        memset(inR, 0, sizeof(inR));
+        d->run(inst, BLOCK);
+        if (sh->arp_held > max_held) max_held = sh->arp_held;
+        if (sh->arp_note >= 0) {
+            int dup = 0;
+            for (int i = 0; i < n_seen; ++i) if (seen_notes[i] == sh->arp_note) dup = 1;
+            if (!dup && n_seen < 128) seen_notes[n_seen++] = sh->arp_note;
+        }
+    }
+    CHECK(max_held == 3, "published arp_held max %d (want 3)", max_held);
+    CHECK(n_seen >= 3, "arp stepped through %d distinct pitches (want >= 3)", n_seen);
+    printf("ok  arp through shared file: held %d, pitches seen ", max_held);
+    for (int i = 0; i < n_seen; ++i) printf("%d ", seen_notes[i]);
+    printf("\n");
+    for (int i = 0; i < 3; ++i) {
+        HukEvent off2 = { HUK_EV_NOTE_OFF, (uint32_t)chord[i], 0, 0 };
+        hurukey_shared_push_event(sh, &off2);
+    }
+    for (int blk = 0; blk < 30; ++blk) {
+        memset(inL, 0, sizeof(inL));
+        memset(inR, 0, sizeof(inR));
+        d->run(inst, BLOCK);
+    }
+    CHECK(sh->arp_held == 0 && sh->arp_note == -1,
+          "arp did not stop after release (held %d note %d)", sh->arp_held, sh->arp_note);
+    printf("ok  arp stops on release (held %d, note %d)\n", sh->arp_held, sh->arp_note);
+
     if (d->deactivate) d->deactivate(inst);
     if (d->cleanup) d->cleanup(inst);
     hurukey_shared_close(sh);

@@ -11,6 +11,15 @@
 
 enum { ENV_IDLE = 0, ENV_ATT = 1, ENV_DEC = 2, ENV_SUS = 3, ENV_REL = 4 };
 
+/* Forward declarations: the arpeggiator helpers live below voice_start,
+ * but huk_dsp_set_params (arp on/off transitions) and the process loop
+ * need them. */
+static void dsp_note_on(HukState *s, int note, int chan, uint32_t vel);
+static void dsp_force_release(HukState *s, int note, int chan);
+static void arp_step_now(HukState *s);
+static void arp_enable_from_voices(HukState *s);
+static void arp_disable_restore_chord(HukState *s);
+
 static inline double ms_to_coef(float ms, int fs)
 {
     double t = (double)ms * 0.001 * (double)fs;
@@ -90,6 +99,11 @@ void huk_dsp_init(HukState *s, int fs, int ch)
     /* bend_s/bend_tgt/sustain_ch are zeroed by the memset above */
     s->cc7_s = 1.0f;
     s->cc7_tgt = 1.0f;
+    s->arp_trig_note = -1;
+    s->arp_trig_base = -1;
+    s->arp_last_pos = -1;
+    s->arp_note = -1;
+    s->arp_rng = 0x2545F491u; /* xorshift seed (random arp mode) */
     s->lfo_value = 0.0f;
     s->lim_gain = 1.0f;
 
@@ -124,8 +138,15 @@ void huk_dsp_free(HukState *s)
 void huk_dsp_set_params(HukState *s, const HukParams *p)
 {
     if (!s || !p) return;
-    s->prm = *p;
-    hurukey_params_clamp(&s->prm);
+    HukParams np = *p;
+    hurukey_params_clamp(&np);
+    const int was_valid = s->prm_valid;
+    const int was_on = (int)(s->prm.v[HUK_P_ARP_ON] + 0.5f) != 0;
+    const int now_on = (int)(np.v[HUK_P_ARP_ON] + 0.5f) != 0;
+    const int seq_changed =
+        (int)(np.v[HUK_P_ARP_MODE] + 0.5f) != (int)(s->prm.v[HUK_P_ARP_MODE] + 0.5f) ||
+        (int)(np.v[HUK_P_ARP_OCTAVES] + 0.5f) != (int)(s->prm.v[HUK_P_ARP_OCTAVES] + 0.5f);
+    s->prm = np;
     if (!s->prm_valid) {
         /* First parameters: snap the smoothed globals instead of gliding from
          * the factory defaults. */
@@ -133,6 +154,12 @@ void huk_dsp_set_params(HukState *s, const HukParams *p)
         s->cutoff_s = s->prm.v[HUK_P_CUTOFF];
         s->prm_valid = 1;
     }
+    /* Arp on/off transitions via the GUI or CLI: turning it on over a held
+     * chord seeds the held set from the sounding voices; turning it off
+     * restores the held chord as ordinary voices. */
+    if (was_valid && now_on && !was_on) arp_enable_from_voices(s);
+    else if (was_valid && !now_on && was_on) arp_disable_restore_chord(s);
+    if (seq_changed) s->arp_seq_dirty = 1;
 }
 
 static void voice_start(HukVoice *v, int note, int chan, uint32_t vel, unsigned long long age)
@@ -164,6 +191,421 @@ static void voice_release(HukVoice *v)
     if (v->stage_filt != ENV_REL && v->stage_filt != ENV_IDLE) v->stage_filt = ENV_REL;
 }
 
+/* Start a voice for a note (the allocation half of HUK_EV_NOTE_ON). */
+static void dsp_note_on(HukState *s, int note, int chan, uint32_t vel)
+{
+    if (vel == 0) vel = 1;
+    /* Same note already sounding on this channel: retrigger it. */
+    for (int i = 0; i < HUK_MAX_VOICES; ++i) {
+        HukVoice *v = &s->voice[i];
+        if (v->active && v->note == note && v->chan == chan && v->stage_amp != ENV_REL) {
+            voice_start(v, note, chan, vel, ++s->note_counter);
+            return;
+        }
+    }
+    /* Free voice first; else steal the oldest, preferring released ones. */
+    int pick = -1;
+    for (int i = 0; i < HUK_MAX_VOICES; ++i) {
+        if (!s->voice[i].active) { pick = i; break; }
+    }
+    if (pick < 0) {
+        /* Prefer the oldest voice that is already releasing, else the oldest. */
+        unsigned long long best_age = ~0ull;
+        for (int i = 0; i < HUK_MAX_VOICES; ++i) {
+            HukVoice *v = &s->voice[i];
+            if (v->active && v->stage_amp == ENV_REL && v->age < best_age) {
+                best_age = v->age;
+                pick = i;
+            }
+        }
+        if (pick < 0) {
+            best_age = ~0ull;
+            for (int i = 0; i < HUK_MAX_VOICES; ++i) {
+                HukVoice *v = &s->voice[i];
+                if (v->active && v->age < best_age) { best_age = v->age; pick = i; }
+            }
+        }
+    }
+    if (pick >= 0) voice_start(&s->voice[pick], note, chan, vel, ++s->note_counter);
+}
+
+/* Release a note honouring the sustain pedal (HUK_EV_NOTE_OFF). */
+static void dsp_note_off(HukState *s, int note, int chan)
+{
+    for (int i = 0; i < HUK_MAX_VOICES; ++i) {
+        HukVoice *v = &s->voice[i];
+        if (!v->active || v->note != note || v->chan != chan) continue;
+        if (s->sustain_ch[chan]) v->sustained = 1;
+        else voice_release(v);
+    }
+}
+
+/* Release a note regardless of the sustain pedal (arpeggiator steps: the
+ * gate, not the pedal, decides how long a step sounds). */
+static void dsp_force_release(HukState *s, int note, int chan)
+{
+    for (int i = 0; i < HUK_MAX_VOICES; ++i) {
+        HukVoice *v = &s->voice[i];
+        if (!v->active || v->note != note || v->chan != chan) continue;
+        v->sustained = 0;
+        voice_release(v);
+    }
+}
+
+/* ---------------- arpeggiator ---------------- */
+
+static int arp_is_on(const HukState *s)
+{
+    return (int)(s->prm.v[HUK_P_ARP_ON] + 0.5f) != 0;
+}
+
+static int arp_is_hold(const HukState *s)
+{
+    return (int)(s->prm.v[HUK_P_ARP_HOLD] + 0.5f) != 0;
+}
+
+static double arp_step_samples(const HukState *s)
+{
+    static const double kBeats[HUK_ARP_DIV_COUNT] = {
+        1.0,        /* 1/4   */
+        0.5,        /* 1/8   */
+        0.75,       /* 1/8.  */
+        1.0 / 3.0,  /* 1/8T  */
+        0.25,       /* 1/16  */
+        1.0 / 6.0,  /* 1/16T */
+        0.125,      /* 1/32  */
+    };
+    double bpm = (double)s->prm.v[HUK_P_ARP_BPM];
+    if (!(bpm > 0.0)) bpm = 120.0;
+    int div = (int)(s->prm.v[HUK_P_ARP_DIV] + 0.5f);
+    if (div < 0) div = 0;
+    if (div >= HUK_ARP_DIV_COUNT) div = HUK_ARP_DIV_COUNT - 1;
+    const double n = 60.0 / bpm * kBeats[div] * (double)s->fs;
+    return n < 1.0 ? 1.0 : n;
+}
+
+/* Rebuild the expanded step sequence from the held set: base notes in mode
+ * order (ascending / descending / insertion order), repeated per octave
+ * range, pitches above 127 dropped and duplicates (same pitch from two
+ * channels) collapsed. */
+static void arp_rebuild(HukState *s)
+{
+    s->arp_seq_dirty = 0;
+    if (s->arp_held_len <= 0) { s->arp_seq_len = 0; return; }
+    const int mode = (int)(s->prm.v[HUK_P_ARP_MODE] + 0.5f);
+    int oct = (int)(s->prm.v[HUK_P_ARP_OCTAVES] + 0.5f);
+    if (oct < 1) oct = 1;
+    if (oct > 4) oct = 4;
+
+    int order[HUK_ARP_MAX_HELD];
+    for (int i = 0; i < s->arp_held_len; ++i) order[i] = i;
+    if (mode != HUK_ARP_PLAYED) {
+        /* insertion sort by pitch, ascending */
+        for (int i = 1; i < s->arp_held_len; ++i) {
+            const int idx = order[i];
+            int j = i - 1;
+            while (j >= 0 && s->arp_held_note[order[j]] > s->arp_held_note[idx]) {
+                order[j + 1] = order[j];
+                --j;
+            }
+            order[j + 1] = idx;
+        }
+        if (mode == HUK_ARP_DOWN || mode == HUK_ARP_DOWNUP) {
+            for (int i = 0, j = s->arp_held_len - 1; i < j; ++i, --j) {
+                const int t = order[i]; order[i] = order[j]; order[j] = t;
+            }
+        }
+    }
+
+    int len = 0;
+    const int descending = (mode == HUK_ARP_DOWN || mode == HUK_ARP_DOWNUP);
+    for (int oi = 0; oi < oct; ++oi) {
+        const int o = descending ? (oct - 1 - oi) : oi;
+        for (int i = 0; i < s->arp_held_len; ++i) {
+            const int hi = order[i];
+            const int note = s->arp_held_note[hi] + 12 * o;
+            if (note < 0 || note > 127) continue;
+            int dup = 0;
+            for (int k = 0; k < len; ++k)
+                if (s->arp_seq_note[k] == note) { dup = 1; break; }
+            if (dup || len >= HUK_ARP_MAX_SEQ) continue;
+            s->arp_seq_note[len] = note;
+            s->arp_seq_base[len] = s->arp_held_note[hi];
+            s->arp_seq_chan[len] = s->arp_held_chan[hi];
+            s->arp_seq_vel[len] = s->arp_held_vel[hi];
+            ++len;
+        }
+    }
+    s->arp_seq_len = len;
+}
+
+static uint32_t arp_rand(HukState *s)
+{
+    uint32_t x = s->arp_rng ? s->arp_rng : 0x2545F491u;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    s->arp_rng = x;
+    return x;
+}
+
+/* Trigger the next step now: release the previous step's note, start the
+ * next sequence pitch (a repeating single pitch at gate 100% simply keeps
+ * sounding) and re-arm the step/gate countdowns. */
+static void arp_step_now(HukState *s)
+{
+    if (s->arp_seq_dirty) arp_rebuild(s);
+    const int len = s->arp_seq_len;
+    if (len <= 0) {
+        if (s->arp_trig_note >= 0) dsp_force_release(s, s->arp_trig_note, s->arp_trig_chan);
+        s->arp_trig_note = -1;
+        s->arp_trig_base = -1;
+        s->arp_sounding = 0;
+        s->arp_gate_pending = 0;
+        s->arp_note = -1;
+        s->arp_running = 0;
+        return;
+    }
+    const int mode = (int)(s->prm.v[HUK_P_ARP_MODE] + 0.5f);
+    int pos = 0;
+    if (mode == HUK_ARP_RANDOM) {
+        pos = (int)(arp_rand(s) % (uint32_t)len);
+        for (int tries = 0; tries < 8 && len > 1 && pos == s->arp_last_pos; ++tries)
+            pos = (int)(arp_rand(s) % (uint32_t)len);
+    } else if (mode == HUK_ARP_UPDOWN || mode == HUK_ARP_DOWNUP) {
+        /* The sequence is already built in the mode's direction (ascending
+         * for up-down, descending for down-up), so both ping-pong over it
+         * the same way. */
+        if (len > 1) {
+            const unsigned long long period = (unsigned long long)(2 * len - 2);
+            const int ph = (int)(s->arp_step % period);
+            pos = ph < len ? ph : (int)period - ph;
+        }
+    } else { /* up / down / played: walk the sequence front to back */
+        pos = (int)(s->arp_step % (unsigned long long)len);
+    }
+    s->arp_last_pos = pos;
+    ++s->arp_step;
+
+    const int note = s->arp_seq_note[pos];
+    const int chan = s->arp_seq_chan[pos];
+    if (s->arp_sounding && s->arp_trig_note == note && s->arp_trig_chan == chan) {
+        /* Same pitch again with the gate still open: keep it sounding. */
+    } else {
+        if (s->arp_trig_note >= 0) dsp_force_release(s, s->arp_trig_note, s->arp_trig_chan);
+        dsp_note_on(s, note, chan, s->arp_seq_vel[pos]);
+        s->arp_trig_note = note;
+        s->arp_trig_base = s->arp_seq_base[pos];
+        s->arp_trig_chan = chan;
+        s->arp_sounding = 1;
+        s->arp_note = note;
+    }
+
+    const double step = arp_step_samples(s);
+    const double gate = (double)s->prm.v[HUK_P_ARP_GATE] / 100.0;
+    s->arp_left = step;
+    s->arp_gate_left = step * gate;
+    s->arp_gate_pending = gate < 0.999;
+}
+
+static void arp_stop(HukState *s)
+{
+    if (s->arp_trig_note >= 0 && s->arp_sounding)
+        dsp_force_release(s, s->arp_trig_note, s->arp_trig_chan);
+    s->arp_held_len = 0;
+    s->arp_seq_len = 0;
+    s->arp_seq_dirty = 1;
+    s->arp_running = 0;
+    s->arp_latched = 0;
+    s->arp_snapshot = 0;
+    s->arp_sounding = 0;
+    s->arp_gate_pending = 0;
+    s->arp_trig_note = -1;
+    s->arp_trig_base = -1;
+    s->arp_note = -1;
+    s->arp_step = 0;
+    s->arp_last_pos = -1;
+}
+
+/* The held set just emptied: with hold on, freeze the current sequence and
+ * keep stepping; otherwise stop. force_stop (CC120 panic) always stops. */
+static void arp_held_emptied(HukState *s, int force_stop)
+{
+    if (!force_stop && arp_is_hold(s) && s->arp_running && s->arp_seq_len > 0) {
+        s->arp_latched = 1;
+        s->arp_snapshot = 0;
+        s->arp_seq_dirty = 0; /* keep the frozen sequence */
+        return;
+    }
+    arp_stop(s);
+}
+
+/* Remove every held entry for one channel (chan < 0 = all channels).
+ * Releases the sounding step when its base note goes away. */
+static void arp_remove_held_chan(HukState *s, int chan, int force_stop)
+{
+    /* Hold on: freeze the sequence as it stands at the first release so
+     * the latched pattern is the chord that was held together. */
+    if (!force_stop && arp_is_hold(s) && s->arp_running && !s->arp_snapshot) {
+        for (int i = 0; i < s->arp_held_len; ++i) {
+            if (chan < 0 || s->arp_held_chan[i] == chan) {
+                arp_rebuild(s);
+                s->arp_snapshot = 1;
+                break;
+            }
+        }
+    }
+    int w = 0;
+    for (int i = 0; i < s->arp_held_len; ++i) {
+        if (chan >= 0 && s->arp_held_chan[i] != chan) {
+            s->arp_held_note[w] = s->arp_held_note[i];
+            s->arp_held_chan[w] = s->arp_held_chan[i];
+            s->arp_held_vel[w] = s->arp_held_vel[i];
+            ++w;
+        }
+    }
+    const int removed = (s->arp_held_len != w);
+    s->arp_held_len = w;
+    if (!removed) return;
+    if (!s->arp_snapshot) s->arp_seq_dirty = 1;
+    if (s->arp_trig_base >= 0 && (chan < 0 || s->arp_trig_chan == chan) &&
+        s->arp_sounding) {
+        /* The triggered note may be an octave shift of a removed base note;
+         * check against the frozen/old sequence is impossible here, so the
+         * caller releases by base via arp_note_off; channel clears simply
+         * release the sounding step of that channel. */
+        dsp_force_release(s, s->arp_trig_note, s->arp_trig_chan);
+        s->arp_sounding = 0;
+        s->arp_gate_pending = 0;
+        s->arp_trig_note = -1;
+        s->arp_trig_base = -1;
+        s->arp_note = -1;
+    }
+    if (s->arp_held_len == 0 && s->arp_running) arp_held_emptied(s, force_stop);
+}
+
+static void arp_note_on(HukState *s, int note, int chan, uint32_t vel)
+{
+    for (int i = 0; i < s->arp_held_len; ++i) {
+        if (s->arp_held_note[i] == note && s->arp_held_chan[i] == chan) {
+            s->arp_held_vel[i] = vel ? vel : 1u; /* re-press: refresh velocity */
+            s->arp_seq_dirty = 1;
+            return;
+        }
+    }
+    if (s->arp_held_len >= HUK_ARP_MAX_HELD) return;
+    const int was_empty = (s->arp_held_len == 0);
+    s->arp_held_note[s->arp_held_len] = note;
+    s->arp_held_chan[s->arp_held_len] = chan;
+    s->arp_held_vel[s->arp_held_len] = vel ? vel : 1u;
+    ++s->arp_held_len;
+    s->arp_seq_dirty = 1;
+    /* A fresh note while a hold snapshot is pending thaws the pattern. */
+    s->arp_snapshot = 0;
+    if (was_empty) {
+        /* Fresh pattern (or first note after a latched freeze): play it
+         * immediately, like a normal note-on. */
+        s->arp_latched = 0;
+        s->arp_step = 0;
+        s->arp_last_pos = -1;
+        s->arp_running = 1;
+        arp_step_now(s);
+    }
+    /* Otherwise the note joins the pattern at the next step boundary. */
+}
+
+static void arp_note_off(HukState *s, int note, int chan)
+{
+    int found = -1;
+    for (int i = 0; i < s->arp_held_len; ++i) {
+        if (s->arp_held_note[i] == note && s->arp_held_chan[i] == chan) { found = i; break; }
+    }
+    if (found < 0) return;
+    /* Hold on: snapshot the sequence at the first release (see
+     * arp_remove_held_chan). */
+    if (arp_is_hold(s) && s->arp_running && !s->arp_snapshot) {
+        arp_rebuild(s);
+        s->arp_snapshot = 1;
+    }
+    for (int i = found + 1; i < s->arp_held_len; ++i) {
+        s->arp_held_note[i - 1] = s->arp_held_note[i];
+        s->arp_held_chan[i - 1] = s->arp_held_chan[i];
+        s->arp_held_vel[i - 1] = s->arp_held_vel[i];
+    }
+    --s->arp_held_len;
+    if (!s->arp_snapshot) s->arp_seq_dirty = 1;
+    if (s->arp_trig_base == note && s->arp_trig_chan == chan && s->arp_sounding) {
+        dsp_force_release(s, s->arp_trig_note, s->arp_trig_chan);
+        s->arp_sounding = 0;
+        s->arp_gate_pending = 0;
+        s->arp_trig_note = -1;
+        s->arp_trig_base = -1;
+        s->arp_note = -1;
+    }
+    if (s->arp_held_len == 0 && s->arp_running) arp_held_emptied(s, 0);
+}
+
+/* arp just switched on over already-sounding voices: adopt their pitches
+ * as the held set, fade them out, and start stepping from the first. */
+static void arp_enable_from_voices(HukState *s)
+{
+    s->arp_held_len = 0;
+    for (int i = 0; i < HUK_MAX_VOICES; ++i) {
+        HukVoice *v = &s->voice[i];
+        if (!v->active || v->stage_amp == ENV_REL) continue;
+        int dup = 0;
+        for (int k = 0; k < s->arp_held_len; ++k)
+            if (s->arp_held_note[k] == v->note && s->arp_held_chan[k] == v->chan) dup = 1;
+        if (!dup && s->arp_held_len < HUK_ARP_MAX_HELD) {
+            s->arp_held_note[s->arp_held_len] = v->note;
+            s->arp_held_chan[s->arp_held_len] = v->chan;
+            s->arp_held_vel[s->arp_held_len] = v->vel;
+            ++s->arp_held_len;
+        }
+        voice_release(v);
+    }
+    s->arp_seq_dirty = 1;
+    s->arp_latched = 0;
+    s->arp_step = 0;
+    s->arp_last_pos = -1;
+    s->arp_trig_note = -1;
+    s->arp_trig_base = -1;
+    s->arp_sounding = 0;
+    if (s->arp_held_len > 0) {
+        s->arp_running = 1;
+        arp_step_now(s);
+    }
+}
+
+/* arp just switched off: hand the held notes back as a plain chord. */
+static void arp_disable_restore_chord(HukState *s)
+{
+    int notes[HUK_ARP_MAX_HELD], chans[HUK_ARP_MAX_HELD];
+    uint32_t vels[HUK_ARP_MAX_HELD];
+    const int n = s->arp_held_len;
+    for (int i = 0; i < n; ++i) {
+        notes[i] = s->arp_held_note[i];
+        chans[i] = s->arp_held_chan[i];
+        vels[i] = s->arp_held_vel[i];
+    }
+    if (s->arp_trig_note >= 0 && s->arp_sounding)
+        dsp_force_release(s, s->arp_trig_note, s->arp_trig_chan);
+    s->arp_held_len = 0;
+    s->arp_seq_len = 0;
+    s->arp_seq_dirty = 1;
+    s->arp_running = 0;
+    s->arp_latched = 0;
+    s->arp_snapshot = 0;
+    s->arp_sounding = 0;
+    s->arp_gate_pending = 0;
+    s->arp_trig_note = -1;
+    s->arp_trig_base = -1;
+    s->arp_note = -1;
+    s->arp_step = 0;
+    s->arp_last_pos = -1;
+    for (int i = 0; i < n; ++i) dsp_note_on(s, notes[i], chans[i], vels[i]);
+}
+
 void huk_dsp_event(HukState *s, const HukEvent *e)
 {
     if (!s || !e) return;
@@ -177,48 +619,14 @@ void huk_dsp_event(HukState *s, const HukEvent *e)
             huk_dsp_event(s, &off);
             return;
         }
-        /* Same note already sounding on this channel: retrigger it. */
-        for (int i = 0; i < HUK_MAX_VOICES; ++i) {
-            HukVoice *v = &s->voice[i];
-            if (v->active && v->note == note && v->chan == chan && v->stage_amp != ENV_REL) {
-                voice_start(v, note, chan, vel, ++s->note_counter);
-                return;
-            }
-        }
-        /* Free voice first; else steal the oldest, preferring released ones. */
-        int pick = -1;
-        for (int i = 0; i < HUK_MAX_VOICES; ++i) {
-            if (!s->voice[i].active) { pick = i; break; }
-        }
-        if (pick < 0) {
-            /* Prefer the oldest voice that is already releasing, else the oldest. */
-            unsigned long long best_age = ~0ull;
-            for (int i = 0; i < HUK_MAX_VOICES; ++i) {
-                HukVoice *v = &s->voice[i];
-                if (v->active && v->stage_amp == ENV_REL && v->age < best_age) {
-                    best_age = v->age;
-                    pick = i;
-                }
-            }
-            if (pick < 0) {
-                best_age = ~0ull;
-                for (int i = 0; i < HUK_MAX_VOICES; ++i) {
-                    HukVoice *v = &s->voice[i];
-                    if (v->active && v->age < best_age) { best_age = v->age; pick = i; }
-                }
-            }
-        }
-        if (pick >= 0) voice_start(&s->voice[pick], note, chan, vel, ++s->note_counter);
+        if (arp_is_on(s)) { arp_note_on(s, note, chan, vel); break; }
+        dsp_note_on(s, note, chan, vel);
         break;
     }
     case HUK_EV_NOTE_OFF: {
         const int note = (int)e->a & 127;
-        for (int i = 0; i < HUK_MAX_VOICES; ++i) {
-            HukVoice *v = &s->voice[i];
-            if (!v->active || v->note != note || v->chan != chan) continue;
-            if (s->sustain_ch[chan]) v->sustained = 1;
-            else voice_release(v);
-        }
+        if (arp_is_on(s)) { arp_note_off(s, note, chan); break; }
+        dsp_note_off(s, note, chan);
         break;
     }
     case HUK_EV_PITCH_BEND: {
@@ -248,6 +656,7 @@ void huk_dsp_event(HukState *s, const HukEvent *e)
             s->sustain_ch[chan] = on;
         } else if (cc == 120) {
             /* All sound off: silence this channel now, no release tail. */
+            if (arp_is_on(s)) arp_remove_held_chan(s, chan, 1);
             for (int i = 0; i < HUK_MAX_VOICES; ++i) {
                 HukVoice *v = &s->voice[i];
                 if (v->chan != chan) continue;
@@ -262,6 +671,7 @@ void huk_dsp_event(HukState *s, const HukEvent *e)
         } else if (cc == 123) {
             /* All notes off is per-channel in MIDI; release this channel
              * through its envelope. */
+            if (arp_is_on(s)) arp_remove_held_chan(s, chan, 0);
             for (int i = 0; i < HUK_MAX_VOICES; ++i) {
                 HukVoice *v = &s->voice[i];
                 if (v->chan != chan) continue;
@@ -273,6 +683,7 @@ void huk_dsp_event(HukState *s, const HukEvent *e)
         break;
     }
     case HUK_EV_ALL_OFF:
+        if (arp_is_on(s)) arp_stop(s);
         for (int i = 0; i < HUK_MAX_VOICES; ++i) voice_release(&s->voice[i]);
         memset(s->sustain_ch, 0, sizeof(s->sustain_ch));
         break;
@@ -419,6 +830,23 @@ void huk_dsp_process(HukState *s, float *buf, int frames)
 
         for (int c = 0; c < 16; ++c)
             s->bend_s[c] += (s->bend_tgt[c] - s->bend_s[c]) * bend_c;
+
+        /* Arpeggiator step clock: close the gate part-way through a step
+         * (when gate < 100%) and trigger the next sequence pitch at the
+         * step boundary, both at sample accuracy. */
+        if (arp_is_on(s) && s->arp_running) {
+            if (s->arp_sounding && s->arp_gate_pending) {
+                s->arp_gate_left -= 1.0;
+                if (s->arp_gate_left <= 0.0) {
+                    dsp_force_release(s, s->arp_trig_note, s->arp_trig_chan);
+                    s->arp_sounding = 0;
+                    s->arp_gate_pending = 0;
+                    s->arp_note = -1;
+                }
+            }
+            s->arp_left -= 1.0;
+            if (s->arp_left <= 0.0) arp_step_now(s);
+        }
 
         float syn_l = 0.0f, syn_r = 0.0f;
 

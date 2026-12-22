@@ -237,8 +237,26 @@ ApplicationWindow {
                             id: groupPanel
                             readonly property int cols: Math.min(4, modelData.controls.length)
                             readonly property int rows: Math.ceil(modelData.controls.length / 4)
+                            // Choice cells grow with their button count
+                            // (label + 2 buttons per row at 26px + spacing);
+                            // panel height sums the tallest cell per row.
+                            function cellHeight(c) {
+                                if (c.kind !== "choice") return 108
+                                return 24 + Math.ceil(c.choices.length / 2) * 30
+                            }
+                            readonly property real contentHeight: {
+                                let total = 0
+                                for (let r = 0; r < rows; ++r) {
+                                    let mx = 108
+                                    const end = Math.min((r + 1) * cols, modelData.controls.length)
+                                    for (let c = r * cols; c < end; ++c)
+                                        mx = Math.max(mx, cellHeight(modelData.controls[c]))
+                                    total += mx
+                                }
+                                return total
+                            }
                             width: cols * 118 + 20
-                            height: 30 + rows * 108 + 8
+                            height: 30 + contentHeight + 8
                             radius: 4
                             color: theme.darkBackground
                             border.color: theme.lighterBackground
@@ -265,7 +283,7 @@ ApplicationWindow {
                                         id: cell
                                         readonly property var c: modelData
                                         width: 118
-                                        height: 108
+                                        height: groupPanel.cellHeight(cell.c)
 
                                         Knob {
                                             objectName: "knob_" + cell.c.key
@@ -330,6 +348,79 @@ ApplicationWindow {
                                             }
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---------------- arpeggiator presets ----------------
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 88
+                Layout.leftMargin: 8
+                Layout.rightMargin: 8
+                Layout.bottomMargin: 4
+                radius: 4
+                color: theme.darkBackground
+                border.color: theme.lighterBackground
+                border.width: 1
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.margins: 8
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Text {
+                            text: "ARPEGGIATOR PRESETS"
+                            font.family: theme.fontFamily
+                            font.pixelSize: 11
+                            font.letterSpacing: 1.2
+                            color: theme.accent
+                        }
+                        Item { Layout.fillWidth: true }
+                        Text {
+                            objectName: "arpStatus"
+                            text: (synth.arpOn ? synth.arpPresetName : "arp off")
+                                  + "  ·  held " + synth.arpHeld
+                                  + "  ·  " + (synth.arpNote >= 0 ? synth.noteName(synth.arpNote) : "—")
+                            font.family: "monospace"
+                            font.pixelSize: 11
+                            color: theme.brightForeground
+                        }
+                    }
+
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Repeater {
+                            model: synth.arpPresets
+                            delegate: Rectangle {
+                                objectName: "arpPreset_" + index
+                                readonly property bool selected:
+                                    synth.arpPresetName === modelData && synth.arpOn
+                                width: presetLabel.implicitWidth + 18
+                                height: 26
+                                radius: 3
+                                color: selected ? theme.accent : theme.lighterBackground
+                                border.color: selected ? theme.accent : theme.muted
+                                border.width: 1
+                                Text {
+                                    id: presetLabel
+                                    anchors.centerIn: parent
+                                    text: modelData
+                                    font.family: theme.fontFamily
+                                    font.pixelSize: 11
+                                    color: selected ? theme.darkBackground : theme.foreground
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: synth.applyArpPreset(index)
                                 }
                             }
                         }
@@ -421,7 +512,7 @@ ApplicationWindow {
                         readonly property int oct: Math.floor(index / 7)
                         readonly property int semi: keyboard.whiteSemis[index % 7] + 12 * oct
                         readonly property int note: win.keyNote(semi)
-                        readonly property bool down: win.heldNotes[note] === true || win.extNotes[note] === true
+                        readonly property bool down: win.heldNotes[note] === true || win.extNotes[note] === true || synth.arpNote === note
                         objectName: "key_" + note
                         x: index * keyboard.kw
                         y: 0
@@ -459,7 +550,7 @@ ApplicationWindow {
                         readonly property int slot: index % 5
                         readonly property int semi: keyboard.blackSemis[slot] + 12 * oct
                         readonly property int note: win.keyNote(semi)
-                        readonly property bool down: win.heldNotes[note] === true || win.extNotes[note] === true
+                        readonly property bool down: win.heldNotes[note] === true || win.extNotes[note] === true || synth.arpNote === note
                         objectName: "key_" + note
                         x: (oct * 7 + keyboard.blackAfter[slot] + 1) * keyboard.kw
                            - keyboard.kw * 0.3

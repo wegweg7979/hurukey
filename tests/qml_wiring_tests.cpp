@@ -27,6 +27,7 @@ private slots:
     void initTestCase();
     void clickChoiceAndDragKnob();
     void keyboardMouseAndKeys();
+    void arpPresetStrip();
 };
 
 void QmlWiringTests::initTestCase()
@@ -164,6 +165,36 @@ void QmlWiringTests::keyboardMouseAndKeys()
     QCOMPARE(spy.count(), 2);
     QCOMPARE(spy.at(1).at(0).toInt(), 72);
     QCOMPARE(spy.at(1).at(1).toBool(), false);
+}
+
+void QmlWiringTests::arpPresetStrip()
+{
+    QTemporaryDir tmp;
+    SynthModel m;
+    QQmlApplicationEngine engine;
+    QQuickWindow *window = loadMain(m, engine, tmp);
+    QVERIFY2(window, "Main.qml failed to load");
+
+    // the preset strip is built from the model's built-in list
+    QVERIFY(findByName(window->contentItem(), QStringLiteral("arpStatus")));
+    QVERIFY(findByName(window->contentItem(), QStringLiteral("arpPreset_0")));
+    QVERIFY(findByName(window->contentItem(), QStringLiteral("arpPreset_7")));
+    QVERIFY(!m.arpOn());
+
+    // clicking "Berlin School" (index 2: up-down, 128 bpm, 1/16, gate 60)
+    QQuickItem *berlin = findByName(window->contentItem(), QStringLiteral("arpPreset_2"));
+    QVERIFY2(berlin, "arpPreset_2 not found");
+    const QPointF c = berlin->mapToScene(QPointF(berlin->width() / 2, berlin->height() / 2));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, c.toPoint());
+    QTest::qWait(100);
+    QVERIFY(m.arpOn());
+    QCOMPARE(m.param(QStringLiteral("arp_mode")), 2.0);
+    QCOMPARE(m.param(QStringLiteral("arp_bpm")), 128.0);
+    QCOMPARE(m.arpPresetName(), QStringLiteral("Berlin School"));
+
+    // changing the patch afterwards does not disturb the preset match
+    m.setParam(QStringLiteral("cutoff"), 900.0);
+    QCOMPARE(m.arpPresetName(), QStringLiteral("Berlin School"));
 }
 
 QTEST_MAIN(QmlWiringTests)

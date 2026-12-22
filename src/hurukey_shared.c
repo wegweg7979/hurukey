@@ -24,6 +24,8 @@ static void huk_shared_reset(GlueShared *g, void *user)
     sh->seq = 0;
     sh->pseq = 0;
     hurukey_params_default(&sh->params);
+    sh->arp_note = -1;
+    sh->arp_held = 0;
     sh->in_bins_db[0] = sh->out_bins_db[0] = 0.0f;
     for (int b = 0; b < HUK_BINS; ++b) {
         sh->in_bins_db[b] = -120.0f;
@@ -189,6 +191,13 @@ void hurukey_params_default(HukParams *p)
     p->v[HUK_P_LFO_CUTOFF]   = 0.0f;
     p->v[HUK_P_MASTER]       = 0.7f;
     p->v[HUK_P_CEILING]      = -1.0f;
+    p->v[HUK_P_ARP_ON]       = 0.0f;    /* off */
+    p->v[HUK_P_ARP_HOLD]     = 0.0f;    /* stop when the keys are released */
+    p->v[HUK_P_ARP_MODE]     = 0.0f;    /* up */
+    p->v[HUK_P_ARP_BPM]      = 120.0f;
+    p->v[HUK_P_ARP_DIV]      = 1.0f;    /* 1/8 */
+    p->v[HUK_P_ARP_GATE]     = 80.0f;
+    p->v[HUK_P_ARP_OCTAVES]  = 1.0f;
 }
 
 /* Stable parameter names: the CLI (--defaults/--live/--set) and preset
@@ -199,7 +208,9 @@ static const char *const kParamKeys[HUK_PARAM_COUNT] = {
     "amp_att", "amp_dec", "amp_sus", "amp_rel",
     "filt_att", "filt_dec", "filt_sus", "filt_rel",
     "lfo_wave", "lfo_rate", "lfo_pitch", "lfo_cutoff",
-    "master", "ceiling"
+    "master", "ceiling",
+    "arp_on", "arp_hold", "arp_mode", "arp_bpm", "arp_div", "arp_gate",
+    "arp_octaves"
 };
 
 const char *hurukey_param_key(int idx)
@@ -263,6 +274,98 @@ void hurukey_params_clamp(HukParams *p)
     if (v[HUK_P_MASTER] > 1) v[HUK_P_MASTER] = 1;
     if (v[HUK_P_CEILING] < -12) v[HUK_P_CEILING] = -12;
     if (v[HUK_P_CEILING] > 0) v[HUK_P_CEILING] = 0;
+    if (v[HUK_P_ARP_ON] < 0) v[HUK_P_ARP_ON] = 0;
+    if (v[HUK_P_ARP_ON] > 1) v[HUK_P_ARP_ON] = 1;
+    if (v[HUK_P_ARP_HOLD] < 0) v[HUK_P_ARP_HOLD] = 0;
+    if (v[HUK_P_ARP_HOLD] > 1) v[HUK_P_ARP_HOLD] = 1;
+    if (v[HUK_P_ARP_MODE] < 0) v[HUK_P_ARP_MODE] = 0;
+    if (v[HUK_P_ARP_MODE] > HUK_ARP_MODE_COUNT - 1) v[HUK_P_ARP_MODE] = HUK_ARP_MODE_COUNT - 1;
+    if (v[HUK_P_ARP_BPM] < 40.0f) v[HUK_P_ARP_BPM] = 40.0f;
+    if (v[HUK_P_ARP_BPM] > 280.0f) v[HUK_P_ARP_BPM] = 280.0f;
+    if (v[HUK_P_ARP_DIV] < 0) v[HUK_P_ARP_DIV] = 0;
+    if (v[HUK_P_ARP_DIV] > HUK_ARP_DIV_COUNT - 1) v[HUK_P_ARP_DIV] = HUK_ARP_DIV_COUNT - 1;
+    if (v[HUK_P_ARP_GATE] < 10.0f) v[HUK_P_ARP_GATE] = 10.0f;
+    if (v[HUK_P_ARP_GATE] > 100.0f) v[HUK_P_ARP_GATE] = 100.0f;
+    if (v[HUK_P_ARP_OCTAVES] < 1) v[HUK_P_ARP_OCTAVES] = 1;
+    if (v[HUK_P_ARP_OCTAVES] > 4) v[HUK_P_ARP_OCTAVES] = 4;
+}
+
+/* Built-in arpeggiator presets (arp parameters only). Order is the GUI
+ * button order; indices here are what SynthModel/tests refer to. */
+static const HukArpPreset kArpPresets[] = {
+    /* name               mode             div             oct hold  bpm    gate */
+    { "Classic Up",       HUK_ARP_UP,      HUK_ARP_DIV_8,  1, 0, 120.0f, 80.0f },
+    { "Octave Excursion", HUK_ARP_UP,      HUK_ARP_DIV_16, 2, 0, 120.0f, 70.0f },
+    { "Berlin School",    HUK_ARP_UPDOWN,  HUK_ARP_DIV_16, 2, 0, 128.0f, 60.0f },
+    { "Downhill",         HUK_ARP_DOWN,    HUK_ARP_DIV_16, 2, 0, 126.0f, 65.0f },
+    { "Random Walk",      HUK_ARP_RANDOM,  HUK_ARP_DIV_8,  2, 0, 112.0f, 75.0f },
+    { "As Played",        HUK_ARP_PLAYED,  HUK_ARP_DIV_16, 1, 0, 100.0f, 90.0f },
+    { "Wide Sweep",       HUK_ARP_UP,      HUK_ARP_DIV_8,  3, 0,  80.0f, 100.0f },
+    { "Latched Pad",      HUK_ARP_UPDOWN,  HUK_ARP_DIV_4,  2, 1,  72.0f, 100.0f },
+};
+
+int hurukey_arp_preset_count(void)
+{
+    return (int)(sizeof(kArpPresets) / sizeof(kArpPresets[0]));
+}
+
+const HukArpPreset *hurukey_arp_preset_at(int idx)
+{
+    if (idx < 0 || idx >= hurukey_arp_preset_count()) return NULL;
+    return &kArpPresets[idx];
+}
+
+static int ascii_lower(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
+}
+
+const HukArpPreset *hurukey_arp_preset_find(const char *name)
+{
+    if (!name || !*name) return NULL;
+    for (int i = 0; i < hurukey_arp_preset_count(); ++i) {
+        const char *a = kArpPresets[i].name, *b = name;
+        while (*a && *b && ascii_lower((unsigned char)*a) == ascii_lower((unsigned char)*b)) {
+            ++a; ++b;
+        }
+        if (*a == '\0' && *b == '\0') return &kArpPresets[i];
+    }
+    return NULL;
+}
+
+void hurukey_params_apply_arp_preset(HukParams *p, const HukArpPreset *preset)
+{
+    if (!p || !preset) return;
+    p->v[HUK_P_ARP_ON] = 1.0f;
+    p->v[HUK_P_ARP_HOLD] = (float)preset->hold;
+    p->v[HUK_P_ARP_MODE] = (float)preset->mode;
+    p->v[HUK_P_ARP_BPM] = preset->bpm;
+    p->v[HUK_P_ARP_DIV] = (float)preset->div;
+    p->v[HUK_P_ARP_GATE] = preset->gate;
+    p->v[HUK_P_ARP_OCTAVES] = (float)preset->octaves;
+    hurukey_params_clamp(p);
+}
+
+static int arp_field_eq(float a, float b)
+{
+    return fabsf(a - b) < 0.01f;
+}
+
+int hurukey_params_match_arp_preset(const HukParams *p)
+{
+    if (!p) return -1;
+    if (!arp_field_eq(p->v[HUK_P_ARP_ON], 1.0f)) return -1;
+    for (int i = 0; i < hurukey_arp_preset_count(); ++i) {
+        const HukArpPreset *pr = &kArpPresets[i];
+        if (arp_field_eq(p->v[HUK_P_ARP_HOLD], (float)pr->hold) &&
+            arp_field_eq(p->v[HUK_P_ARP_MODE], (float)pr->mode) &&
+            arp_field_eq(p->v[HUK_P_ARP_BPM], pr->bpm) &&
+            arp_field_eq(p->v[HUK_P_ARP_DIV], (float)pr->div) &&
+            arp_field_eq(p->v[HUK_P_ARP_GATE], pr->gate) &&
+            arp_field_eq(p->v[HUK_P_ARP_OCTAVES], (float)pr->octaves))
+            return i;
+    }
+    return -1;
 }
 
 int hurukey_preset_default_path(char *buf, size_t n)

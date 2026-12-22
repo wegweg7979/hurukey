@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 # The DSP core and CLI build with the Makefile; this project is the window:
 # a Qt6/QML app in src/gui over the same C core and the shared mmap file.
-project(hurukey-gui VERSION 0.1.0 LANGUAGES C CXX)
+project(hurukey-gui VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
