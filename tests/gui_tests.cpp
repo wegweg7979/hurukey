@@ -296,10 +296,34 @@ void GuiTests::chainToggleStandalone()
     QTRY_VERIFY_WITH_TIMEOUT(m.chainBypassed() && !m.chainBusy(), 3000);
     m.setInputIndex(1);
     QCOMPARE(m.input(), QStringLiteral("Built-in Microphone"));
+    QCOMPARE(m.inputIndex(), 1); // the picker binds on this, not on the label
+    QCOMPARE(m.inputRaw(), QStringLiteral("alsa_input.pci.hw-mic"));
     QTRY_VERIFY_WITH_TIMEOUT(!m.chainBusy(), 3000);
     QVERIFY(m.status().contains(QStringLiteral("input -> alsa_input.pci.hw-mic")));
+    QCOMPARE(m.outputLabels().value(0), QStringLiteral("Dry-run Sink"));
+    QCOMPARE(m.outputIndex(), 0);
     m.setInputIndex(0);
     QTRY_VERIFY_WITH_TIMEOUT(!m.chainBusy(), 3000);
+    QCOMPARE(m.inputIndex(), 0);
+
+    // A selection that is no longer listed stays in the picker as
+    // "<name> (not present)" instead of silently reading entry 0 — the chain
+    // may still be tapping that very device.
+    {
+        QFile f(m_tmp->path() + "/config/pipewire/pipewire.conf.d/input.marker");
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write("alsa_input.pci.hw-gone");
+    }
+    // The 3 s status poll picks up the changed input= line; the picker's list
+    // only changes on refreshDevices, so poll it here.
+    QTRY_VERIFY_WITH_TIMEOUT(m.inputRaw() == QStringLiteral("alsa_input.pci.hw-gone"), 6000);
+    for (int i = 0; i < 20 && !m.input().endsWith(QStringLiteral("(not present)")); ++i) {
+        m.refreshDevices();
+        QTest::qWait(150);
+    }
+    QVERIFY2(m.input().endsWith(QStringLiteral("(not present)")),
+             qPrintable(QStringLiteral("input() = %1").arg(m.input())));
+    QCOMPARE(m.inputIndex(), m.inputLabels().size() - 1);
     m.toggleChain();
     QTRY_VERIFY(!m.chainBusy());
     QVERIFY(!m.chainOn());

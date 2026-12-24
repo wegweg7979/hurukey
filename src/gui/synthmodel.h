@@ -74,6 +74,9 @@ class SynthModel : public QObject
     Q_PROPERTY(QStringList outputLabels READ outputLabels NOTIFY devicesChanged)
     Q_PROPERTY(QString input READ input NOTIFY devicesChanged)
     Q_PROPERTY(QString output READ output NOTIFY devicesChanged)
+    Q_PROPERTY(QString inputRaw READ inputRaw NOTIFY devicesChanged)
+    Q_PROPERTY(int inputIndex READ inputIndex NOTIFY devicesChanged)
+    Q_PROPERTY(int outputIndex READ outputIndex NOTIFY devicesChanged)
     Q_PROPERTY(bool racked READ racked NOTIFY chainChanged)
     Q_PROPERTY(bool engineRunning READ engineRunning NOTIFY meterChanged)
     Q_PROPERTY(double levelIn READ levelIn NOTIFY meterChanged)
@@ -115,9 +118,15 @@ public:
     QString output() const
     {
         const int i = m_outputRaws.indexOf(m_outputRaw);
-        if (i >= 0) return m_outputLabels.value(i);
+        if (i >= 0) return m_outputLabels.at(i);
         return m_outputRaw.isEmpty() ? QStringLiteral("(unset)") : m_outputRaw;
     }
+    QString inputRaw() const { return m_inputRaw; }
+    // Indices for the ComboBoxes. Binding currentIndex on a label is both
+    // ambiguous (two devices can share a description) and stale after the
+    // widget moves itself; the index is derived from the raw name instead.
+    int inputIndex() const { return qMax(0, m_inputRaws.indexOf(m_inputRaw)); }
+    int outputIndex() const { return qMax(0, m_outputRaws.indexOf(m_outputRaw)); }
     bool racked() const { return m_racked; }
     bool engineRunning() const { return m_engineRunning; }
     double levelIn() const { return m_levelIn; }
@@ -221,7 +230,6 @@ private:
     QString m_inputRaw = QStringLiteral("system");
     QString m_outputRaw;
     QProcess *m_devProc = nullptr;
-    int m_devStage = 0;
 
     bool m_engineRunning = false;
     double m_levelIn = -120.0, m_levelOut = -120.0, m_limiterDb = 0.0, m_lfo = 0.0;

@@ -5,3 +5,4 @@ build/
 /tools/host_check
 /tools/shared_lifecycle_check
 *.o
+/tools/cli_push_check

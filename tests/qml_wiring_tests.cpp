@@ -1,8 +1,11 @@
 // QML wiring: load the real Main.qml offscreen, click choice buttons, drag a
 // knob, play the on-screen keyboard with the mouse and with computer keys.
 #include <QtTest>
+#include <QDir>
+#include <QFile>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQmlExpression>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QTemporaryDir>
@@ -20,6 +23,31 @@ static QQuickItem *findByName(QQuickItem *root, const QString &name)
     return nullptr;
 }
 
+// Fake ctl scripts for the device pickers: the offscreen window must not ask
+// the host's PipeWire session for anything, and a plain /bin/sh script keeps
+// the asynchronous sources/sinks fetch deterministic.
+static void writeFakeCtl(const QTemporaryDir &tmp)
+{
+    QDir().mkpath(tmp.path() + QStringLiteral("/bin"));
+    const QString dir = tmp.path() + QStringLiteral("/bin");
+    auto write = [](const QString &name, const QString &body) {
+        QFile f(name);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
+        QTextStream ts(&f);
+        ts << "#!/bin/sh\n" << body << "\n";
+        ts.flush();
+        f.close();
+        f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    };
+    write(dir + QStringLiteral("/hururack"), QStringLiteral("exit 1"));
+    write(dir + QStringLiteral("/hurukey-ctl"),
+          QStringLiteral("case \"$1\" in\n"
+                         "  status) echo 'conf:     (none)' ; echo 'input:    system' ; echo 'target:   dryrun.sink' ; echo 'bypassed: no' ;;\n"
+                         "  sources) printf 'alsa_input.pci.hw-mic\\tBuilt-in Microphone\\n' ;;\n"
+                         "  sinks) printf 'dryrun.sink\\tDry-run Sink\\n' ;;\n"
+                         "esac"));
+}
+
 class QmlWiringTests : public QObject
 {
     Q_OBJECT
@@ -35,12 +63,24 @@ void QmlWiringTests::initTestCase()
     QStandardPaths::setTestModeEnabled(true);
 }
 
-static QQuickWindow *loadMain(SynthModel &m, QQmlApplicationEngine &engine, QTemporaryDir &tmp)
+// Environment for one offscreen window, set BEFORE SynthModel is built (its
+// constructor already kicks off the async sources/sinks fetch).
+static void prepareEnv(const QTemporaryDir &tmp)
 {
     qputenv("XDG_CONFIG_HOME", (tmp.path() + "/config").toUtf8());
     qputenv("XDG_RUNTIME_DIR", tmp.path().toUtf8());
     qunsetenv("HURUKEY_SHARED");
     qputenv("HURUKEY_NO_MIDI", "1");
+    writeFakeCtl(tmp);
+    const QByteArray bindir = (tmp.path() + "/bin").toUtf8();
+    QByteArray path = qgetenv("PATH");
+    if (!path.startsWith(bindir + ':')) path = bindir + ':' + path;
+    qputenv("PATH", path);
+}
+
+static QQuickWindow *loadMain(SynthModel &m, QQmlApplicationEngine &engine, QTemporaryDir &tmp)
+{
+    prepareEnv(tmp);
     static Theme theme(QStringLiteral("/nonexistent"));
     engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
     engine.rootContext()->setContextProperty(QStringLiteral("synth"), &m);
@@ -57,6 +97,7 @@ static QQuickWindow *loadMain(SynthModel &m, QQmlApplicationEngine &engine, QTem
 void QmlWiringTests::clickChoiceAndDragKnob()
 {
     QTemporaryDir tmp;
+    prepareEnv(tmp);
     SynthModel m;
     QQmlApplicationEngine engine;
     QQuickWindow *window = loadMain(m, engine, tmp);
@@ -69,6 +110,35 @@ void QmlWiringTests::clickChoiceAndDragKnob()
     QVERIFY(findByName(window->contentItem(), QStringLiteral("devicesRefresh")));
     QVERIFY(findByName(window->contentItem(), QStringLiteral("keyboard")));
     QVERIFY(findByName(window->contentItem(), QStringLiteral("key_60")));
+
+    // The device pickers track the model through a Binding object on
+    // inputIndex/outputIndex: a plain currentIndex binding would be dead
+    // after the first ComboBox selection.
+    QTRY_VERIFY_WITH_TIMEOUT(m.inputLabels().size() >= 2, 5000);
+    QVERIFY(m.outputLabels().size() >= 1);
+    QQuickItem *inPicker = findByName(window->contentItem(), QStringLiteral("inputPicker"));
+    QQuickItem *outPicker = findByName(window->contentItem(), QStringLiteral("outputPicker"));
+    QVERIFY(inPicker && outPicker);
+    QCOMPARE(inPicker->property("count").toInt(), m.inputLabels().size());
+    QCOMPARE(outPicker->property("count").toInt(), m.outputLabels().size());
+    QCOMPARE(inPicker->property("currentIndex").toInt(), m.inputIndex());
+    QCOMPARE(outPicker->property("currentIndex").toInt(), m.outputIndex());
+
+    // Falsify the binding claim: ComboBox writes currentIndex itself on
+    // activation, and a JS assignment is what kills a plain `currentIndex:`
+    // binding. The Binding object survives it, so the next devicesChanged
+    // re-syncs the picker to the model.
+    QQmlExpression assign(engine.rootContext(), inPicker, QStringLiteral("currentIndex = 1"));
+    assign.evaluate();
+    QCOMPARE(inPicker->property("currentIndex").toInt(), 1);
+    QVERIFY(m.inputIndex() != 1); // the model did not move: a failed switch
+    // refreshDevices is asynchronous (a ctl QProcess), so give it a bounded
+    // window; a broken binding leaves currentIndex stuck at 1 forever.
+    for (int i = 0; i < 30 && inPicker->property("currentIndex").toInt() != m.inputIndex(); ++i) {
+        if (i % 5 == 0) m.refreshDevices();
+        QTest::qWait(100);
+    }
+    QCOMPARE(inPicker->property("currentIndex").toInt(), m.inputIndex());
 
     // choice button: filter -> high-pass (index 1)
     QQuickItem *hp = findByName(window->contentItem(), QStringLiteral("choice_filt_type_1"));
@@ -111,6 +181,7 @@ void QmlWiringTests::clickChoiceAndDragKnob()
 void QmlWiringTests::keyboardMouseAndKeys()
 {
     QTemporaryDir tmp;
+    prepareEnv(tmp);
     SynthModel m;
     QQmlApplicationEngine engine;
     QQuickWindow *window = loadMain(m, engine, tmp);
@@ -174,6 +245,7 @@ void QmlWiringTests::keyboardMouseAndKeys()
 void QmlWiringTests::arpPresetStrip()
 {
     QTemporaryDir tmp;
+    prepareEnv(tmp);
     SynthModel m;
     QQmlApplicationEngine engine;
     QQuickWindow *window = loadMain(m, engine, tmp);

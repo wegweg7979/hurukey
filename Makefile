@@ -20,7 +20,8 @@ HDRS       = src/hurukey_dsp.h src/hurukey_shared.h \
              $(GLUEDIR)/glue_shared.h $(GLUEDIR)/glue_spectrum.h \
              $(GLUEDIR)/glue_ladspa.h
 
-all: hurukey hurukey.so tools/synth_harness tools/shared_lifecycle_check
+all: hurukey hurukey.so tools/synth_harness tools/shared_lifecycle_check tools/cli_push_check
+
 
 hurukey: src/hurukey_cli.c $(SRC_COMMON) $(HDRS)
 	$(CC) $(CFLAGS) -o $@ src/hurukey_cli.c $(SRC_COMMON) $(LDLIBS)
@@ -39,6 +40,12 @@ tools/shared_lifecycle_check: tools/shared_lifecycle_check.c $(SRC_COMMON) $(HDR
 # live params + MIDI ring through the shared file.
 tools/host_check: tools/host_check.c $(SRC_COMMON) $(HDRS) src/ladspa_min.h
 	$(CC) $(CFLAGS) -o $@ tools/host_check.c $(SRC_COMMON) -ldl $(LDLIBS)
+
+# The CLI's live MIDI injection (--push-note/--push-all-off) against a
+# throwaway $HURUKEY_SHARED, popped through the shared API.
+tools/cli_push_check: tools/cli_push_check.c src/hurukey_shared.c src/hurukey_shared.h \
+                      $(GLUEDIR)/glue_shared.c $(GLUEDIR)/glue_shared.h
+	$(CC) $(CFLAGS) -o $@ tools/cli_push_check.c src/hurukey_shared.c $(GLUEDIR)/glue_shared.c $(LDLIBS)
 
 install: all
 	install -d $(LADSPADIR) $(BINDIR)
@@ -60,10 +67,11 @@ gui:
 gui-test:
 	./bin/gui-test
 
-check: all tools/host_check
+check: all tools/host_check tools/cli_push_check
 	./tools/synth_harness
 	./tools/shared_lifecycle_check
 	./tools/host_check ./hurukey.so
+	./tools/cli_push_check ./hurukey
 	./bin/ctl-check
 
 # Loads the chain into a private PipeWire daemon (not part of check: under the
@@ -72,7 +80,8 @@ chain-test: hurukey hurukey.so
 	./bin/chain-check
 
 clean:
-	rm -f hurukey hurukey.so tools/synth_harness tools/host_check tools/shared_lifecycle_check
+	rm -f hurukey hurukey.so tools/synth_harness tools/host_check \
+	      tools/shared_lifecycle_check tools/cli_push_check
 	rm -rf build
 
 .PHONY: all install install-gui gui gui-test check chain-test clean

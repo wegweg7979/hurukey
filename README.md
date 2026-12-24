@@ -21,6 +21,7 @@ bin/chain-check        emitted config in a private PipeWire daemon (real host ch
 tools/synth_harness.c  DSP checks: pitch, waveforms, envelopes, filter, LFO, limiter, voices, arpeggiator
 tools/shared_lifecycle_check.c   shared-file states + event ring order/overflow
 tools/host_check.c     dlopen host: bypass bit-exact, look-ahead passthrough, live params, ring
+tools/cli_push_check.c CLI --push-note/--push-all-off into a throwaway shared ring
 tests/                 Qt tests: model, QML wiring (clicks/keys), real ALSA sequencer round trip
 ```
 
@@ -65,7 +66,9 @@ The on-screen keyboard and the computer keys (`Z S X D C V G B H N J M` + `Q 2 W
 `−`/`=` change octave) push into the same event ring, so keyboard and MIDI mix freely.
 
 MIDI enters the plugin through the shared ring (`HukEvent`: note on/off, bend, CC, all-off),
-consumed at the start of every audio chunk (≤512 frames → ≤10.7 ms at 48 kHz).
+consumed at the start of every audio chunk (≤512 frames → ≤10.7 ms at 48 kHz). Outside the
+window, `hurukey --push-note 60` / `--push-all-off` queue into that same ring, which is how a
+scripted or private-host run drives the synth without an ALSA sequencer.
 
 ## Presets
 
@@ -98,15 +101,24 @@ run while another app feeds it, and MIDI notes would be silent). Effect-only rac
 
 Standalone (no rack): `hurukey-ctl on` emits `90-hurukey-sink.conf` (also non-passive) and
 routes the default sink through `hurukey.sink`; `hurukey-ctl off` removes it and restores the
-hardware sink. `hurukey-ctl bypass` routes straight to hardware with no restart (`use`
-routes back); `hurukey-ctl latency 256|auto` pins/releases the graph quantum live. The
-emitted chain requests `node.latency = "256/48000"` (~5.3 ms; `$HURUKEY_LATENCY` frames,
-`0` disables). `hurukey-ctl sources|sinks` list devices; `input NAME` taps that Pulse
-source through the synth (which passes its input through and adds its voices) to the
-output sink instead of presenting `hurukey.sink` (`input system` restores it), and
-`output NAME` selects the playback sink. Input/output changes restart PipeWire to apply;
-in source mode bypass mutes the processed output. The window's footer pickers drive the
-same commands (through `hururack-ctl` when the synth is a rack slot).
+hardware sink (in source mode it leaves the default sink alone — the chain never owned it
+there). `hurukey-ctl bypass` routes straight to hardware with no restart (`use` routes back);
+`hurukey-ctl latency 256|auto` pins/releases the graph quantum live. The emitted chain
+*requests* a low quantum (`node.latency = "256/48000"`, ~5.3 ms; `$HURUKEY_LATENCY` frames,
+`0` disables) — it is a request, not a guarantee: the driver owns the quantum, so read back
+what actually happened with `pw-top`'s QUANT column or `keep quantum:<n>` in the daemon's
+own log (`PIPEWIRE_DEBUG=4`), measured while audio flows. `hurukey-ctl sources|sinks` list
+devices; `input NAME` taps that Pulse source through the synth (which passes its input
+through and adds its voices) to the output sink instead of presenting `hurukey.sink`
+(`input system` restores it), and `output NAME` selects the playback sink. A `.monitor`
+input is emitted as the native sink tap WirePlumber links without the Pulse layer
+(`stream.capture.sink` with the sink itself as target, suffix stripped) — a `.monitor` node
+name only exists inside pipewire-pulse. Input/output changes restart PipeWire to apply;
+re-selecting the current device is a no-op, and a device picked while the chain is off is
+only recorded (the next `on` installs it, nothing restarts). In source mode bypass mutes the
+processed output. The window's footer pickers drive the same commands (through
+`hururack-ctl` when the synth is a rack slot), binding on the model's device indices rather
+than on label text.
 
 ## CLI
 
@@ -118,6 +130,7 @@ hurukey --live [--set KEY=VALUE ...]                  read/write the shared para
                                                    (--set merges into current values)
 hurukey --save-preset [FILE] / --load-preset [FILE]   preset file <-> shared params
 hurukey --arp-presets / --arp-preset NAME             built-in arpeggiator presets
+hurukey --push-note N | --push-all-off                queue a MIDI event into the ring
 hurukey --note 60 --secs 1                            render one note (f32le stereo)
 ```
 
@@ -129,3 +142,13 @@ make chain-test         # emitted chain in a private PipeWire daemon
 ./bin/gui-test          # builds the GUI in the image, runs ctest, renders build/smoke.png
 ../audio-ci.sh          # whole suite (now includes hurukey)
 ```
+
+`bin/ctl-check` covers the device pickers (a monitor input emitted as the native sink tap,
+re-selecting the current device as a no-op, a name pactl does not list refused, a selection
+made while the chain is off recorded but not installed), source-mode bypass resolving
+`hurukey.playback` through `wpctl status -n` with a stub wpctl that rejects `inspect -n`,
+and the latency pin naming a missing `pw-metadata` (package `pipewire-utils`) instead of
+blaming PipeWire. `bin/chain-check` also greps the emitted monitor-tap config.
+`tools/cli_push_check` runs the real binary's `--push-note`/`--push-all-off` against a
+throwaway `$HURUKEY_SHARED` and pops the ring through the shared API (hermetic: no ALSA
+sequencer, no session file).

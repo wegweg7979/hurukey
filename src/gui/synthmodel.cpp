@@ -551,7 +551,11 @@ void SynthModel::toggleChainBypass()
 // Applying one restarts PipeWire — the busy text says so.
 void SynthModel::setInputIndex(int index)
 {
-    if (m_chainBusy || m_ctlProc) return;
+    // Only a running apply blocks a selection: the 3 s status poll also owns
+    // m_ctlProc, and gating on it dropped every click that landed on a poll
+    // (the ComboBox had already moved, so the choice silently reverted).
+    // runCtlAction takes m_ctlProc over; the poll's own handler then bails out.
+    if (m_chainBusy) return;
     if (index < 0 || index >= m_inputRaws.size()) return;
     const QString raw = m_inputRaws.value(index);
     if (raw == m_inputRaw) return;
@@ -563,7 +567,7 @@ void SynthModel::setInputIndex(int index)
 
 void SynthModel::setOutputIndex(int index)
 {
-    if (m_chainBusy || m_ctlProc) return;
+    if (m_chainBusy) return;
     if (index < 0 || index >= m_outputRaws.size()) return;
     const QString raw = m_outputRaws.value(index);
     if (raw == m_outputRaw) return;
@@ -581,7 +585,6 @@ void SynthModel::refreshDevices()
 
 void SynthModel::startDeviceFetch(bool sources)
 {
-    m_devStage = sources ? 1 : 2;
     const QString prog = (m_racked ? QStringLiteral("hururack-ctl") : QStringLiteral("hurukey-ctl"));
     QProcess *p = new QProcess(this);
     m_devProc = p;
@@ -589,17 +592,15 @@ void SynthModel::startDeviceFetch(bool sources)
         if (m_devProc == p) m_devProc = nullptr;
         p->deleteLater();
         if (sources) startDeviceFetch(false);
-        else m_devStage = 0;
     });
     connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
             this, [this, p, sources](int rc, QProcess::ExitStatus) {
         if (m_devProc != p) { p->deleteLater(); return; }
         m_devProc = nullptr;
-        if (rc == 0)
-            parseDevices(sources, QString::fromLocal8Bit(p->readAllStandardOutput()));
+        const QByteArray out = p->readAllStandardOutput();
         p->deleteLater();
+        if (rc == 0) parseDevices(sources, QString::fromLocal8Bit(out));
         if (sources) startDeviceFetch(false);
-        else m_devStage = 0;
     });
     p->start(prog, QStringList{sources ? QStringLiteral("sources") : QStringLiteral("sinks")});
 }
@@ -611,7 +612,8 @@ void SynthModel::parseDevices(bool sources, const QString &out)
     QStringList labels;
     if (sources) {
         raws << QStringLiteral("system");
-        labels << m_racked ? QStringLiteral("System audio (rack.sink)") : QStringLiteral("System audio (hurukey.sink)");
+        labels << (m_racked ? QStringLiteral("System audio (rack.sink)")
+                            : QStringLiteral("System audio (hurukey.sink)"));
     }
     const QStringList lines = out.split(QLatin1Char('\n'));
     for (const QString &line : lines) {
@@ -623,10 +625,22 @@ void SynthModel::parseDevices(bool sources, const QString &out)
         raws << name;
         labels << (desc.isEmpty() ? name : desc);
     }
+    // Keep a selection that is no longer listed (unplugged mic, renamed sink)
+    // in the list, marked, instead of silently falling back to entry 0 —
+    // otherwise the picker claims "System audio" while the chain is still
+    // tapping the missing device.
     if (sources) {
+        if (!raws.contains(m_inputRaw)) {
+            raws << m_inputRaw;
+            labels << m_inputRaw + QStringLiteral(" (not present)");
+        }
         m_inputRaws = raws;
         m_inputLabels = labels;
     } else {
+        if (!m_outputRaw.isEmpty() && !raws.contains(m_outputRaw)) {
+            raws << m_outputRaw;
+            labels << m_outputRaw + QStringLiteral(" (not present)");
+        }
         m_outputRaws = raws;
         m_outputLabels = labels;
     }

@@ -59,6 +59,26 @@ for want in "using port 0 ('Input L') as input 0" \
     grep -qF "$want" "$run/pw.log" && ok "host mapped: $want" || bad "missing port mapping: $want"
 done
 
+# A sink monitor must be emitted in the native shape: WirePlumber links a
+# sink's monitor ports only with stream.capture.sink on the sink itself, and
+# the ".monitor" node name only exists inside pipewire-pulse.
+"$root/hurukey" --emit-conf --plugin "$root/hurukey.so" \
+    --input alsa_output.test-speakers.monitor > "$run/chain-monitor.conf"
+if grep -q 'stream.capture.sink = true' "$run/chain-monitor.conf" \
+   && grep -q 'target.object    = "alsa_output.test-speakers"' "$run/chain-monitor.conf" \
+   && grep -q 'node.name        = "hurukey.capture"' "$run/chain-monitor.conf" \
+   && ! grep -q 'target.object.*\.monitor' "$run/chain-monitor.conf" \
+   && ! grep -q 'Audio/Sink' "$run/chain-monitor.conf"; then
+    ok "monitor-tap emission is the native sink tap (stream.capture.sink, no suffix)"
+else
+    bad "monitor-tap emission is not the native shape"
+fi
+# The synth must keep running with no app feeding it (no node.passive in
+# either input mode), or MIDI notes would be silent until something plays.
+grep -q 'node.passive' "$run/chain-monitor.conf" \
+    && bad "the monitor-tap emit made the synth chain passive" \
+    || ok "the monitor-tap emit keeps the synth non-passive"
+
 errs=$(grep -E '^\[E\]' "$run/pw.log" | grep -v "can't connect: Host is down" || true)
 if [ -n "$errs" ]; then
     bad "unexpected host errors:"

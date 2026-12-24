@@ -596,7 +596,18 @@ ApplicationWindow {
                             objectName: "inputPicker"
                             Layout.preferredWidth: 250
                             model: synth.inputLabels
-                            currentIndex: Math.max(0, synth.inputLabels.indexOf(synth.input))
+                            // The widget writes currentIndex itself on
+                            // activation, which kills a plain `currentIndex:`
+                            // binding — then a failed switch (or a change made
+                            // from the CLI) could never be reflected back. A
+                            // Binding object survives that write, so the
+                            // picker keeps tracking the model.
+                            Binding {
+                                target: inputPicker
+                                property: "currentIndex"
+                                value: synth.inputIndex
+                                restoreMode: Binding.RestoreNone
+                            }
                             onActivated: synth.setInputIndex(currentIndex)
                             font.family: theme.fontFamily; font.pixelSize: 12
                             background: Rectangle { color: theme.lighterBackground; radius: 3; border.color: theme.muted }
@@ -611,8 +622,13 @@ ApplicationWindow {
                             objectName: "outputPicker"
                             Layout.preferredWidth: 250
                             model: synth.outputLabels
-                            currentIndex: Math.max(0, synth.outputLabels.indexOf(synth.output))
-                            onActivated: synth.setOutputIndex(currentIndex)
+                            Binding {
+                                target: outputPicker
+                                property: "currentIndex"
+                                value: synth.outputIndex
+                                restoreMode: Binding.RestoreNone
+                            }
+                            onActivated: synth.setOutputIndex(index)
                             font.family: theme.fontFamily; font.pixelSize: 12
                             background: Rectangle { color: theme.lighterBackground; radius: 3; border.color: theme.muted }
                             contentItem: Text { leftPadding: 8; verticalAlignment: Text.AlignVCenter; text: outputPicker.displayText; font.family: theme.fontFamily; font.pixelSize: 12; color: theme.brightForeground; elide: Text.ElideRight }
