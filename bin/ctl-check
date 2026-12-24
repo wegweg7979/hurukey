@@ -47,6 +47,51 @@ out=$("$ctl" unuse 2>&1) || bad "unuse failed"
 expect 'default sink -> dryrun.sink' "$out" "unuse restores the hardware sink (dry-run)"
 
 # live parameters through the CLI -> shared file
+# --- bypass / latency / device selection (chain is installed here) ---
+out=$("$ctl" bypass 2>&1) || bad "bypass failed: $out"
+expect 'bypassed:' "$out" "bypass reports the true-bypass state (dry-run)"
+echo "$out" | grep -q 'restarting PipeWire' && bad "bypass restarted PipeWire" || ok "bypass does not restart PipeWire"
+out=$("$ctl" latency 256 2>&1) || bad "latency failed: $out"
+expect 'clock.force-quantum 256' "$out" "latency pins the graph quantum live (dry-run)"
+if "$ctl" latency banana >/dev/null 2>&1; then bad "latency banana was accepted"; else ok "latency rejects a non-numeric value"; fi
+
+# --- device selection: fake pactl on PATH for this section only ---
+mkdir -p "$tmp/fakebin"
+cat > "$tmp/fakebin/pactl" <<'PACTLEOF'
+#!/bin/sh
+case "$*" in
+"list sources") printf 'Source #1\n\tState: IDLE\n\tName: alsa_input.pci.hw-mic\n\tDescription: Built-in Microphone\n\nSource #2\n\tState: RUNNING\n\tName: alsa_output.pci.hw-speakers.monitor\n\tDescription: Monitor of Built-in Speakers\n\nSource #3\n\tName: hurukey.sink.monitor\n\tDescription: hurukey\n' ;;
+"list sinks") printf 'Sink #1\n\tState: RUNNING\n\tName: alsa_output.pci.hw-speakers\n\tDescription: Built-in Speakers\n\nSink #2\n\tName: hurukey.sink\n\tDescription: hurukey\n' ;;
+"list short sinks") printf '1\tdryrun.sink\tPipeWire\tfloat32le\n' ;;
+"list short sources") printf '1\talsa_input.pci.hw-mic\tPipeWire\n' ;;
+*) : ;;
+esac
+PACTLEOF
+chmod +x "$tmp/fakebin/pactl"
+old_path=$PATH
+export PATH="$tmp/fakebin:$PATH"
+out=$("$ctl" sources 2>&1) || bad "sources failed: $out"
+expect 'alsa_input.pci.hw-mic' "$out" "sources lists the microphone source"
+expect 'Built-in Microphone' "$out" "sources shows human descriptions"
+echo "$out" | grep -q 'hurukey.sink.monitor' && bad "sources includes the chain's own monitor" || ok "sources excludes the chain's own nodes"
+out=$("$ctl" sinks 2>&1) || bad "sinks failed: $out"
+expect 'alsa_output.pci.hw-speakers' "$out" "sinks lists the hardware sink"
+echo "$out" | grep -q 'hurukey.sink' && bad "sinks includes hurukey.sink itself" || ok "sinks excludes hurukey.sink"
+out=$("$ctl" input alsa_input.pci.hw-mic 2>&1) || bad "input switch failed: $out"
+expect 'target.object.*alsa_input.pci.hw-mic' "$(cat "$conf")" "input switch emits a capture target for the source"
+echo "$(cat "$conf")" | grep -q 'Audio/Sink' && bad "source mode still presents a virtual sink" || ok "source mode has no virtual sink"
+expect 'restarting PipeWire' "$out" "input switch restarts to apply (dry-run)"
+out=$("$ctl" use 2>&1) || bad "use in source mode failed: $out"
+expect 'set-mute -n hurukey.playback 0' "$out" "use in source mode unmutes the chain output (dry-run)"
+out=$("$ctl" bypass 2>&1) || bad "bypass in source mode failed: $out"
+expect 'set-mute -n hurukey.playback 1' "$out" "bypass in source mode mutes the chain output (dry-run)"
+echo "$out" | grep -q 'restarting PipeWire' && bad "source-mode bypass restarted PipeWire" || ok "source-mode bypass does not restart PipeWire"
+out=$("$ctl" output alsa_output.pci.hw-speakers 2>&1) || bad "output switch failed: $out"
+expect 'node.target  = "alsa_output.pci.hw-speakers"' "$(cat "$conf")" "output switch retargets playback in the emitted config"
+out=$("$ctl" input system 2>&1) || bad "input system failed: $out"
+expect 'name.*=.*"hurukey.sink"' "$(cat "$conf")" "input system restores the virtual sink mode"
+export PATH="$old_path"
+
 out=$("$HOME/.local/bin/hurukey" --set cutoff=1000 --set master=0.42 --live 2>&1) \
     || bad "--set/--live failed: $out"
 out=$("$HOME/.local/bin/hurukey" --live 2>&1)

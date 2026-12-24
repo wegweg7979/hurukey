@@ -98,12 +98,21 @@ run while another app feeds it, and MIDI notes would be silent). Effect-only rac
 
 Standalone (no rack): `hurukey-ctl on` emits `90-hurukey-sink.conf` (also non-passive) and
 routes the default sink through `hurukey.sink`; `hurukey-ctl off` removes it and restores the
-hardware sink.
+hardware sink. `hurukey-ctl bypass` routes straight to hardware with no restart (`use`
+routes back); `hurukey-ctl latency 256|auto` pins/releases the graph quantum live. The
+emitted chain requests `node.latency = "256/48000"` (~5.3 ms; `$HURUKEY_LATENCY` frames,
+`0` disables). `hurukey-ctl sources|sinks` list devices; `input NAME` taps that Pulse
+source through the synth (which passes its input through and adds its voices) to the
+output sink instead of presenting `hurukey.sink` (`input system` restores it), and
+`output NAME` selects the playback sink. Input/output changes restart PipeWire to apply;
+in source mode bypass mutes the processed output. The window's footer pickers drive the
+same commands (through `hururack-ctl` when the synth is a rack slot).
 
 ## CLI
 
 ```
-hurukey --emit-conf [--plugin PATH] [--target NAME]   filter-chain block
+hurukey --emit-conf [--plugin PATH] [--target NAME] [--input NAME|system]
+                                                   filter-chain block
 hurukey --defaults                                    factory parameters
 hurukey --live [--set KEY=VALUE ...]                  read/write the shared params
                                                    (--set merges into current values)

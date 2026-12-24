@@ -69,6 +69,11 @@ class SynthModel : public QObject
     Q_PROPERTY(QVariantList groups READ groups CONSTANT)
     Q_PROPERTY(bool chainOn READ chainOn NOTIFY chainChanged)
     Q_PROPERTY(bool chainBusy READ chainBusy NOTIFY chainChanged)
+    Q_PROPERTY(bool chainBypassed READ chainBypassed NOTIFY chainChanged)
+    Q_PROPERTY(QStringList inputLabels READ inputLabels NOTIFY devicesChanged)
+    Q_PROPERTY(QStringList outputLabels READ outputLabels NOTIFY devicesChanged)
+    Q_PROPERTY(QString input READ input NOTIFY devicesChanged)
+    Q_PROPERTY(QString output READ output NOTIFY devicesChanged)
     Q_PROPERTY(bool racked READ racked NOTIFY chainChanged)
     Q_PROPERTY(bool engineRunning READ engineRunning NOTIFY meterChanged)
     Q_PROPERTY(double levelIn READ levelIn NOTIFY meterChanged)
@@ -99,6 +104,20 @@ public:
     QVariantList groups() const;
     bool chainOn() const { return m_chainOn; }
     bool chainBusy() const { return m_chainBusy; }
+    bool chainBypassed() const { return m_chainBypassed; }
+    QStringList inputLabels() const { return m_inputLabels; }
+    QStringList outputLabels() const { return m_outputLabels; }
+    QString input() const
+    {
+        const int i = m_inputRaws.indexOf(m_inputRaw);
+        return i >= 0 ? m_inputLabels.value(i) : m_inputRaw;
+    }
+    QString output() const
+    {
+        const int i = m_outputRaws.indexOf(m_outputRaw);
+        if (i >= 0) return m_outputLabels.value(i);
+        return m_outputRaw.isEmpty() ? QStringLiteral("(unset)") : m_outputRaw;
+    }
     bool racked() const { return m_racked; }
     bool engineRunning() const { return m_engineRunning; }
     double levelIn() const { return m_levelIn; }
@@ -136,6 +155,10 @@ public:
     Q_INVOKABLE void noteOff(int note);
     Q_INVOKABLE void allNotesOff();
     Q_INVOKABLE void toggleChain();
+    Q_INVOKABLE void toggleChainBypass();
+    Q_INVOKABLE void setInputIndex(int index);
+    Q_INVOKABLE void setOutputIndex(int index);
+    Q_INVOKABLE void refreshDevices();
     Q_INVOKABLE void refreshChain();
     Q_INVOKABLE QString noteName(int note) const;
     /* Apply a built-in arpeggiator preset by index (arpPresets order);
@@ -149,6 +172,7 @@ public:
 
 signals:
     void chainChanged();
+    void devicesChanged();
     void chainReady(); /* an async refreshChain query has completed */
     void meterChanged();
     void midiChanged();
@@ -166,6 +190,9 @@ private:
     void refreshArpPresetName();
     void connectMidi();
     void startChainQuery(const QString &prog, const QStringList &args);
+    void runCtlAction(const QString &action, const QStringList &args, const QString &busyText);
+    void startDeviceFetch(bool sources);
+    void parseDevices(bool sources, const QString &out);
 
     HurukeyShared *m_sh = nullptr;
     QString m_sharedPath;
@@ -186,6 +213,15 @@ private:
     bool m_chainBusy = false;
     bool m_racked = false;
     QProcess *m_ctlProc = nullptr;
+    bool m_chainBypassed = false;
+    QStringList m_inputRaws{QStringLiteral("system")};
+    QStringList m_inputLabels{QStringLiteral("System audio (virtual sink)")};
+    QStringList m_outputRaws;
+    QStringList m_outputLabels;
+    QString m_inputRaw = QStringLiteral("system");
+    QString m_outputRaw;
+    QProcess *m_devProc = nullptr;
+    int m_devStage = 0;
 
     bool m_engineRunning = false;
     double m_levelIn = -120.0, m_levelOut = -120.0, m_limiterDb = 0.0, m_lfo = 0.0;

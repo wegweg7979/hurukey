@@ -63,6 +63,10 @@ void QmlWiringTests::clickChoiceAndDragKnob()
     QVERIFY2(window, "Main.qml failed to load");
 
     QVERIFY(findByName(window->contentItem(), QStringLiteral("chainButton")));
+    QVERIFY(findByName(window->contentItem(), QStringLiteral("bypassButton")));
+    QVERIFY(findByName(window->contentItem(), QStringLiteral("inputPicker")));
+    QVERIFY(findByName(window->contentItem(), QStringLiteral("outputPicker")));
+    QVERIFY(findByName(window->contentItem(), QStringLiteral("devicesRefresh")));
     QVERIFY(findByName(window->contentItem(), QStringLiteral("keyboard")));
     QVERIFY(findByName(window->contentItem(), QStringLiteral("key_60")));
 

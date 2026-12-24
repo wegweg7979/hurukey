@@ -267,10 +267,17 @@ void GuiTests::chainToggleStandalone()
     const QString bin = m_tmp->path() + "/bin";
     writeScript(bin, "hururack", "exit 1"); // not a rack slot
     writeScript(bin, "hurukey-ctl",
+                "conf=\"$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hurukey-sink.conf\"\n"
                 "case \"$1\" in\n"
-                "  status) echo 'plugin: /x'; echo 'conf:     (none)' ;;\n"
-                "  on) echo 'hurukey chain enabled' ;;\n"
-                "  off) echo 'hurukey chain disabled' ;;\n"
+                "  status) byp=no; [ -f \"$(dirname \"$conf\")/bypassed.marker\" ] && byp=yes; inp=system; [ -f \"$(dirname \"$conf\")/input.marker\" ] && inp=$(cat \"$(dirname \"$conf\")/input.marker\"); echo 'plugin: /x'; if [ -f \"$conf\" ]; then echo \"conf:     $conf\"; else echo 'conf:     (none)'; fi; echo 'target:   dryrun.sink'; echo \"input:    $inp\"; echo \"bypassed: $byp\" ;;\n"
+                "  on) mkdir -p \"$(dirname \"$conf\")\"; rm -f \"$(dirname \"$conf\")/bypassed.marker\"; echo x > \"$conf\"; echo 'hurukey chain enabled' ;;\n"
+                "  off) rm -f \"$conf\" \"$(dirname \"$conf\")/bypassed.marker\"; echo 'hurukey chain disabled' ;;\n"
+                "  bypass) mkdir -p \"$(dirname \"$conf\")\"; touch \"$(dirname \"$conf\")/bypassed.marker\"; echo 'bypassed: all streams go straight to hardware' ;;\n"
+                "  use) rm -f \"$(dirname \"$conf\")/bypassed.marker\"; echo 'default sink -> hurukey' ;;\n"
+                "  sources) printf 'alsa_input.pci.hw-mic\\tBuilt-in Microphone\\n' ;;\n"
+                "  sinks) printf 'dryrun.sink\\tDry-run Sink\\n' ;;\n"
+                "  input) mkdir -p \"$(dirname \"$conf\")\"; printf '%s' \"$2\" > \"$(dirname \"$conf\")/input.marker\"; echo \"input -> $2 (chain restarting)\" ;;\n"
+                "  output) echo \"output -> $2 (chain restarting)\" ;;\n"
                 "esac");
     SynthModel m;
     QSignalSpy readySpy(&m, &SynthModel::chainReady);
@@ -283,6 +290,16 @@ void GuiTests::chainToggleStandalone()
     QTRY_VERIFY(!m.chainBusy());
     QVERIFY(m.chainOn());
     QVERIFY(m.status().contains(QStringLiteral("enabled")));
+    // true chain bypass toggle + device pickers (standalone ctl fake)
+    QTRY_VERIFY_WITH_TIMEOUT(m.inputLabels().size() >= 2, 3000);
+    m.toggleChainBypass();
+    QTRY_VERIFY_WITH_TIMEOUT(m.chainBypassed() && !m.chainBusy(), 3000);
+    m.setInputIndex(1);
+    QCOMPARE(m.input(), QStringLiteral("Built-in Microphone"));
+    QTRY_VERIFY_WITH_TIMEOUT(!m.chainBusy(), 3000);
+    QVERIFY(m.status().contains(QStringLiteral("input -> alsa_input.pci.hw-mic")));
+    m.setInputIndex(0);
+    QTRY_VERIFY_WITH_TIMEOUT(!m.chainBusy(), 3000);
     m.toggleChain();
     QTRY_VERIFY(!m.chainBusy());
     QVERIFY(!m.chainOn());

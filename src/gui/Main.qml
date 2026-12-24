@@ -576,16 +576,65 @@ ApplicationWindow {
             // ---------------- footer ----------------
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 34
+                Layout.preferredHeight: 66
                 color: theme.darkerBackground
                 border.color: theme.lighterBackground
                 border.width: 1
 
-                RowLayout {
+                ColumnLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: 12
-                    anchors.rightMargin: 12
-                    spacing: 12
+                    spacing: 0
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 32
+                        Layout.leftMargin: 12
+                        Layout.rightMargin: 12
+                        spacing: 8
+                        Text { text: "in"; font.family: theme.fontFamily; font.pixelSize: 11; color: theme.muted }
+                        ComboBox {
+                            id: inputPicker
+                            objectName: "inputPicker"
+                            Layout.preferredWidth: 250
+                            model: synth.inputLabels
+                            currentIndex: Math.max(0, synth.inputLabels.indexOf(synth.input))
+                            onActivated: synth.setInputIndex(currentIndex)
+                            font.family: theme.fontFamily; font.pixelSize: 12
+                            background: Rectangle { color: theme.lighterBackground; radius: 3; border.color: theme.muted }
+                            contentItem: Text { leftPadding: 8; verticalAlignment: Text.AlignVCenter; text: inputPicker.displayText; font.family: theme.fontFamily; font.pixelSize: 12; color: theme.brightForeground; elide: Text.ElideRight }
+                            popup: Popup { y: inputPicker.height; width: inputPicker.width; padding: 1
+                                background: Rectangle { color: theme.darkBackground; border.color: theme.muted }
+                                contentItem: ListView { implicitHeight: Math.min(360, contentHeight); clip: true; model: inputPicker.delegateModel; currentIndex: inputPicker.highlightedIndex; ScrollIndicator.vertical: ScrollIndicator {} } }
+                        }
+                        Text { text: "out"; font.family: theme.fontFamily; font.pixelSize: 11; color: theme.muted }
+                        ComboBox {
+                            id: outputPicker
+                            objectName: "outputPicker"
+                            Layout.preferredWidth: 250
+                            model: synth.outputLabels
+                            currentIndex: Math.max(0, synth.outputLabels.indexOf(synth.output))
+                            onActivated: synth.setOutputIndex(currentIndex)
+                            font.family: theme.fontFamily; font.pixelSize: 12
+                            background: Rectangle { color: theme.lighterBackground; radius: 3; border.color: theme.muted }
+                            contentItem: Text { leftPadding: 8; verticalAlignment: Text.AlignVCenter; text: outputPicker.displayText; font.family: theme.fontFamily; font.pixelSize: 12; color: theme.brightForeground; elide: Text.ElideRight }
+                            popup: Popup { y: outputPicker.height; width: outputPicker.width; padding: 1
+                                background: Rectangle { color: theme.darkBackground; border.color: theme.muted }
+                                contentItem: ListView { implicitHeight: Math.min(360, contentHeight); clip: true; model: outputPicker.delegateModel; currentIndex: outputPicker.highlightedIndex; ScrollIndicator.vertical: ScrollIndicator {} } }
+                        }
+                        Rectangle {
+                            objectName: "devicesRefresh"
+                            width: 74; height: 24; radius: 3
+                            color: theme.lighterBackground
+                            Text { anchors.centerIn: parent; text: "refresh"; font.family: theme.fontFamily; font.pixelSize: 11; color: theme.foreground }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: synth.refreshDevices() }
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 34
+                        Layout.leftMargin: 12
+                        Layout.rightMargin: 12
+                        spacing: 12
 
                     Rectangle {
                         id: chainButton
@@ -605,6 +654,21 @@ ApplicationWindow {
                             onClicked: synth.toggleChain()
                         }
                     }
+                    Rectangle {
+                        id: bypassButton
+                        objectName: "bypassButton"
+                        visible: synth.chainOn
+                        width: 104; height: 24; radius: 3
+                        color: synth.chainBypassed ? theme.yellow : theme.lighterBackground
+                        opacity: synth.chainBusy ? 0.6 : 1
+                        Text { anchors.centerIn: parent
+                               text: "bypass: " + (synth.chainBypassed ? "on" : "off")
+                               font.family: theme.fontFamily; font.pixelSize: 11
+                               color: synth.chainBypassed ? theme.darkBackground : theme.foreground }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: synth.toggleChainBypass() }
+                    }
+
 
                     Rectangle {
                         visible: synth.racked
@@ -647,6 +711,7 @@ ApplicationWindow {
                         elide: Text.ElideRight
                         font.family: theme.fontFamily; font.pixelSize: 11; color: theme.muted
                         Layout.maximumWidth: 360
+                    }
                     }
                 }
             }
