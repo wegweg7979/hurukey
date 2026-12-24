@@ -242,5 +242,44 @@ echo "$out" | grep -q 'restarting PipeWire' && bad "--no-restart restarted the s
 if "$ctl" on --bogus >/dev/null 2>&1; then bad "unknown option accepted"; else ok "unknown option rejected"; fi
 "$ctl" off >/dev/null 2>&1 || true
 
+
+# --- racked lock: while hurukey_synth is a hururack slot,
+# input/output/retarget refuse and touch nothing; reads and everything else
+# stay as they are. A stub hururack (HURUKEY_RACK_BIN) answering slot 3 is
+# the rack; a stub exiting 1 is the standalone case above.
+mkdir -p "$tmp/fakebin"
+cat > "$tmp/fakebin/hururack" <<'RACKEOF'
+#!/bin/sh
+if [ "$1" = --slot-of ] && [ "$2" = hurukey_synth ]; then echo 3; exit 0; fi
+exit 1
+RACKEOF
+chmod +x "$tmp/fakebin/hururack"
+
+"$ctl" on --no-restart >/dev/null 2>&1 || bad "on --no-restart (for the racked lock) failed"
+conf_before=$(cat "$conf" 2>/dev/null)
+state_before=$(cat "$XDG_STATE_HOME/hurukey/target" 2>/dev/null; cat "$XDG_STATE_HOME/hurukey/input" 2>/dev/null)
+if out=$(HURUKEY_RACK_BIN="$tmp/fakebin/hururack" "$ctl" input alsa_input.pci.hw-mic 2>&1); then
+    bad "racked input was accepted"
+else
+    expect 'hururack slot 3' "$out" "racked input refuses with the rack message"
+    expect 'hururack-ctl input' "$out" "racked input points at hururack-ctl"
+fi
+if out=$(HURUKEY_RACK_BIN="$tmp/fakebin/hururack" "$ctl" output alsa_output.pci.hw-speakers 2>&1); then
+    bad "racked output was accepted"
+else
+    expect 'hururack slot 3' "$out" "racked output refuses with the rack message"
+fi
+if "$ctl" retarget >/dev/null 2>&1; then
+    bad "racked retarget was accepted"
+else
+    ok "racked retarget refuses"
+fi
+[ "$(cat "$conf" 2>/dev/null)" = "$conf_before" ] && ok "racked refusals left the config untouched" || bad "racked refusals rewrote the config"
+[ "$(cat "$XDG_STATE_HOME/hurukey/target" 2>/dev/null; cat "$XDG_STATE_HOME/hurukey/input" 2>/dev/null)" = "$state_before" ] && ok "racked refusals left the state files untouched" || bad "racked refusals wrote state"
+out=$("$ctl" input 2>&1) && expect 'system' "$out" "a bare input read still works while racked" || bad "bare input read failed while racked: $out"
+out=$("$ctl" status 2>&1) || bad "status while racked failed: $out"
+out=$(HURUKEY_RACK_BIN=/nonexistent "$ctl" input system 2>&1) || bad "standalone input failed: $out"
+expect 'input already system (no restart)' "$out" "standalone input is unaffected by the lock"
+
 [ "$fail" = 0 ] && echo "ok: hurukey-ctl behaves as documented"
 exit $fail

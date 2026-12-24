@@ -440,8 +440,19 @@ void SynthModel::startChainQuery(const QString &prog, const QStringList &args)
         const int stage = m_chainStage;
         p->deleteLater();
         if (stage == 1) {
-            const bool racked = (rc == 0);
-            if (racked != m_racked) { m_racked = racked; emit chainChanged(); }
+            // rc 0 with a slot number = racked; keep the index for the hint.
+            bool racked = false;
+            int slot = -1;
+            if (rc == 0) {
+                bool ok = false;
+                const int v = out.trimmed().toInt(&ok);
+                if (ok && v >= 0) { racked = true; slot = v; }
+            }
+            if (racked != m_racked || slot != m_rackSlot) {
+                m_racked = racked;
+                m_rackSlot = slot;
+                emit chainChanged();
+            }
             m_chainStage = 2;
             startChainQuery(racked ? QStringLiteral("hururack-ctl") : QStringLiteral("hurukey-ctl"),
                             { QStringLiteral("status") });

@@ -43,6 +43,27 @@ mkdir -p "$STATE_DIR"
 die() { echo "hurukey-ctl: $*" >&2; exit 1; }
 need() { [ -x "$1" ] || die "missing $1 (run 'make install' first)"; }
 
+# While hurukey_synth is a slot in the hururack rack, the rack owns this
+# plugin's routing: slot N is fed by slot N-1 and feeds slot N+1, so
+# hurukey-ctl input|output|retarget must not rewrite it.
+# `hururack --slot-of hurukey_synth` exits 0 with the slot number when
+# racked; anything else (absent, or the binary not installed) means
+# standalone and the lock stays off. A test may point HURUKEY_RACK_BIN
+# at a stub, mirroring speechfit's SPEECHFIT_RACK_BIN.
+rack_slot() {
+    local bin="${HURUKEY_RACK_BIN:-hururack}" out
+    command -v "$bin" >/dev/null 2>&1 || return 1
+    out=$("$bin" --slot-of hurukey_synth 2>/dev/null) || return 1
+    case "$out" in *[!0-9-]*) return 1 ;; esac
+    [ -n "$out" ] || return 1
+    printf '%s' "$out"
+}
+refuse_if_racked() {
+    local slot
+    slot=$(rack_slot) || return 0
+    die "hurukey is hururack slot $slot — in/out routing is set in hururack (use: hururack-ctl input|output)"
+}
+
 session_cmd() {
     if [ "$DRYRUN" = 1 ]; then
         echo "dry-run: $*"
@@ -457,6 +478,9 @@ sinks)
     list_devices sinks
     ;;
 input)
+    # Selecting (not merely showing) is locked while racked; a bare
+    # `input` stays a read.
+    [ -n "${args[0]:-}" ] && refuse_if_racked
     sel="${args[0]:-}"
     if [ -z "$sel" ]; then
         echo "$(cur_input)"
@@ -478,6 +502,11 @@ input)
     fi
     ;;
 output|retarget)
+    # Selecting is locked while racked (a bare `output` stays a read;
+    # `retarget` always selects).
+    if [ "$cmd" = retarget ] || [ -n "${target_opt:-}" ] || [ -n "${args[0]:-}" ]; then
+        refuse_if_racked
+    fi
     t="${target_opt:-${args[0]:-}}"
     if [ -z "$t" ] && [ "$cmd" = output ]; then
         # A bare `output` reports the recorded sink instead of selecting one.

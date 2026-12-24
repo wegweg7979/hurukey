@@ -594,6 +594,8 @@ ApplicationWindow {
                         ComboBox {
                             id: inputPicker
                             objectName: "inputPicker"
+                            enabled: !synth.racked
+                            opacity: synth.racked ? 0.45 : 1.0
                             Layout.preferredWidth: 250
                             model: synth.inputLabels
                             // The widget writes currentIndex itself on
@@ -620,6 +622,8 @@ ApplicationWindow {
                         ComboBox {
                             id: outputPicker
                             objectName: "outputPicker"
+                            enabled: !synth.racked
+                            opacity: synth.racked ? 0.45 : 1.0
                             Layout.preferredWidth: 250
                             model: synth.outputLabels
                             Binding {
@@ -638,6 +642,8 @@ ApplicationWindow {
                         }
                         Rectangle {
                             objectName: "devicesRefresh"
+                            enabled: !synth.racked
+                            opacity: synth.racked ? 0.45 : 1.0
                             width: 74; height: 24; radius: 3
                             color: theme.lighterBackground
                             Text { anchors.centerIn: parent; text: "refresh"; font.family: theme.fontFamily; font.pixelSize: 11; color: theme.foreground }
@@ -686,12 +692,12 @@ ApplicationWindow {
                     }
 
 
-                    Rectangle {
+                    Text {
                         visible: synth.racked
-                        width: 74; height: 24; radius: 3
-                        color: theme.lighterBackground
-                        Text { anchors.centerIn: parent; text: "rack slot"
-                               font.family: theme.fontFamily; font.pixelSize: 11; color: theme.foreground }
+                        objectName: "rackHint"
+                        text: "slot " + (synth.rackSlot + 1) + " — in/out follow the chain (routing is set in hururack)"
+                        font.family: theme.fontFamily; font.pixelSize: 11
+                        color: theme.yellow
                     }
 
                     Text {

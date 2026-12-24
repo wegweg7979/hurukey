@@ -9,6 +9,7 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QTemporaryDir>
+#include <QFileInfo>
 
 #include "synthmodel.h"
 #include "theme.h"
@@ -56,6 +57,7 @@ private slots:
     void clickChoiceAndDragKnob();
     void keyboardMouseAndKeys();
     void arpPresetStrip();
+    void rackedLocksPickers();
 };
 
 void QmlWiringTests::initTestCase()
@@ -271,6 +273,66 @@ void QmlWiringTests::arpPresetStrip()
     // changing the patch afterwards does not disturb the preset match
     m.setParam(QStringLiteral("cutoff"), 900.0);
     QCOMPARE(m.arpPresetName(), QStringLiteral("Berlin School"));
+}
+
+// While hurukey_synth is a hururack slot (fake hururack answering slot 0),
+// the real pickers from Main.qml must be disabled and dimmed, the rack hint
+// visible, and the refresh button disabled. A fake hururack exiting 1
+// leaves them enabled, exactly as today.
+void QmlWiringTests::rackedLocksPickers()
+{
+    QTemporaryDir tmp;
+    prepareEnv(tmp);
+    const QString bindir = tmp.path() + "/bin";
+    auto rewrite = [&bindir](const QString &name, const QString &body) {
+        QFile f(bindir + "/" + name);
+        QVERIFY2(f.open(QIODevice::WriteOnly | QIODevice::Truncate), qPrintable(name));
+        QTextStream ts(&f);
+        ts << "#!/bin/sh\n" << body << "\n";
+        ts.flush();
+        f.close();
+        QVERIFY(QFile::setPermissions(bindir + "/" + name,
+                                      QFileInfo(bindir + "/" + name).permissions()
+                                          | QFileDevice::ExeOwner));
+    };
+    rewrite(QStringLiteral("hururack"),
+            QStringLiteral("if [ \"$1\" = --slot-of ]; then echo 0; exit 0; fi; exit 1"));
+    rewrite(QStringLiteral("hururack-ctl"),
+            QStringLiteral("case \"$1\" in\n"
+                           "  status) echo 'conf:     /tmp/90-hururack-sink.conf' ; echo 'target:   dryrun.sink' ; echo 'input:    system' ; echo 'bypassed: no' ;;\n"
+                           "  sources|sinks) exit 0 ;;\n"
+                           "esac"));
+
+    SynthModel m;
+    QQmlApplicationEngine engine;
+    QQuickWindow *window = loadMain(m, engine, tmp);
+    QVERIFY2(window, "Main.qml failed to load");
+
+    QQuickItem *inPicker = findByName(window->contentItem(), QStringLiteral("inputPicker"));
+    QQuickItem *outPicker = findByName(window->contentItem(), QStringLiteral("outputPicker"));
+    QQuickItem *refresh = findByName(window->contentItem(), QStringLiteral("devicesRefresh"));
+    QQuickItem *hint = findByName(window->contentItem(), QStringLiteral("rackHint"));
+    QVERIFY2(inPicker && outPicker && refresh && hint, "picker row not found");
+
+    QTRY_VERIFY_WITH_TIMEOUT(m.racked(), 5000);
+    QCOMPARE(m.rackSlot(), 0);
+    QTRY_VERIFY_WITH_TIMEOUT(!inPicker->property("enabled").toBool(), 3000);
+    QVERIFY(!outPicker->property("enabled").toBool());
+    QVERIFY(!refresh->property("enabled").toBool());
+    QVERIFY(qAbs(inPicker->property("opacity").toDouble() - 0.45) < 0.01);
+    QVERIFY(hint->property("visible").toBool());
+    QVERIFY2(hint->property("text").toString().contains(QStringLiteral("slot 1")),
+             qPrintable(hint->property("text").toString()));
+    QVERIFY2(hint->property("text").toString().contains(QStringLiteral("hururack")),
+             qPrintable(hint->property("text").toString()));
+
+    rewrite(QStringLiteral("hururack"), QStringLiteral("exit 1"));
+    m.refreshChain();
+    QTRY_VERIFY_WITH_TIMEOUT(!m.racked(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(inPicker->property("enabled").toBool(), 3000);
+    QVERIFY(outPicker->property("enabled").toBool());
+    QVERIFY(refresh->property("enabled").toBool());
+    QVERIFY(!hint->property("visible").toBool());
 }
 
 QTEST_MAIN(QmlWiringTests)

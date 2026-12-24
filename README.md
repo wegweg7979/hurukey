@@ -115,7 +115,11 @@ input is emitted as the native sink tap WirePlumber links without the Pulse laye
 (`stream.capture.sink` with the sink itself as target, suffix stripped) — a `.monitor` node
 name only exists inside pipewire-pulse. Input/output changes restart PipeWire to apply;
 re-selecting the current device is a no-op, and a device picked while the chain is off is
-only recorded (the next `on` installs it, nothing restarts). In source mode bypass mutes the
+only recorded (the next `on` installs it, nothing restarts). While the synth is a hururack
+slot the rack owns routing: the window's pickers and refresh are disabled and dimmed with a
+`slot N — in/out follow the chain (routing is set in hururack)` hint, and
+`hurukey-ctl input|output|retarget` refuse without touching state, config or the session
+(use `hururack-ctl input|output`); bare reads still work. In source mode bypass mutes the
 processed output. The window's footer pickers drive the same commands (through
 `hururack-ctl` when the synth is a rack slot), binding on the model's device indices rather
 than on label text.

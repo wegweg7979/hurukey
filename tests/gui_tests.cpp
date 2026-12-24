@@ -27,6 +27,7 @@ private slots:
     void arpPresetApplyAndPoll();
     void chainToggleStandalone();
     void chainToggleRacked();
+    void rackedLocksRouting();
 
 private:
     QString writeScript(const QString &dir, const QString &name, const QString &body);
@@ -345,6 +346,7 @@ void GuiTests::chainToggleRacked()
     m.refreshChain();
     QTRY_COMPARE(readySpy.count(), 1); /* async chain query completed */
     QVERIFY(m.racked());
+    QCOMPARE(m.rackSlot(), 1); /* the stub hururack answers slot 1 */
     QVERIFY(m.chainOn());
     m.toggleChain();
     QTRY_VERIFY(!m.chainBusy());
@@ -384,6 +386,33 @@ void GuiTests::metersPollAndPresetAutosave()
         return QString::fromUtf8(f.readAll()).contains(QStringLiteral("cutoff = 4321"));
     };
     QTRY_VERIFY_WITH_TIMEOUT(fileHasCutoff(), 4000);
+}
+
+// The lock lifts on its own: once the stub hururack stops claiming the
+// synth is a slot, the next poll clears racked (and rackSlot), so the
+// pickers enable again. (The disabled-widget half is in qml_wiring_tests.)
+void GuiTests::rackedLocksRouting()
+{
+    const QString bin = m_tmp->path() + "/bin";
+    writeScript(bin, "hururack", "if [ \"$1\" = --slot-of ]; then echo 0; exit 0; fi; exit 1");
+    writeScript(bin, "hururack-ctl",
+                "case \"$1\" in\n"
+                "  status) echo 'conf:     /tmp/90-hururack-sink.conf' ;;\n"
+                "esac");
+    writeScript(bin, "hurukey-ctl",
+                "case \"$1\" in\n"
+                "  status) echo 'conf:     (none)' ;;\n"
+                "  sources) printf 'alsa_input.pci.hw-mic\\tBuilt-in Microphone\\n' ;;\n"
+                "  sinks) printf 'dryrun.sink\\tDry-run Sink\\n' ;;\n"
+                "esac");
+    SynthModel m;
+    QTRY_VERIFY_WITH_TIMEOUT(m.racked(), 5000);
+    QCOMPARE(m.rackSlot(), 0);
+
+    writeScript(bin, "hururack", "exit 1");
+    m.refreshChain();
+    QTRY_VERIFY_WITH_TIMEOUT(!m.racked(), 5000);
+    QCOMPARE(m.rackSlot(), -1);
 }
 
 QTEST_MAIN(GuiTests)

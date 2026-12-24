@@ -78,6 +78,7 @@ class SynthModel : public QObject
     Q_PROPERTY(int inputIndex READ inputIndex NOTIFY devicesChanged)
     Q_PROPERTY(int outputIndex READ outputIndex NOTIFY devicesChanged)
     Q_PROPERTY(bool racked READ racked NOTIFY chainChanged)
+    Q_PROPERTY(int rackSlot READ rackSlot NOTIFY chainChanged)
     Q_PROPERTY(bool engineRunning READ engineRunning NOTIFY meterChanged)
     Q_PROPERTY(double levelIn READ levelIn NOTIFY meterChanged)
     Q_PROPERTY(double levelOut READ levelOut NOTIFY meterChanged)
@@ -128,6 +129,7 @@ public:
     int inputIndex() const { return qMax(0, m_inputRaws.indexOf(m_inputRaw)); }
     int outputIndex() const { return qMax(0, m_outputRaws.indexOf(m_outputRaw)); }
     bool racked() const { return m_racked; }
+    int rackSlot() const { return m_rackSlot; }
     bool engineRunning() const { return m_engineRunning; }
     double levelIn() const { return m_levelIn; }
     double levelOut() const { return m_levelOut; }
@@ -221,6 +223,7 @@ private:
     bool m_chainOn = false;
     bool m_chainBusy = false;
     bool m_racked = false;
+    int m_rackSlot = -1; /* hururack slot index while racked, -1 standalone */
     QProcess *m_ctlProc = nullptr;
     bool m_chainBypassed = false;
     QStringList m_inputRaws{QStringLiteral("system")};
